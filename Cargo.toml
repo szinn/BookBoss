@@ -32,7 +32,7 @@ testcontainers-modules = { version = "0.15.0", features = [
 wiremock = "0.6.5"
 
 # Error handling
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 thiserror = "2.0.21"
 
 # Crypto
