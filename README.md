@@ -6,6 +6,8 @@ BookBoss is a self-hosted digital library manager built in Rust. It provides a
 web-based interface for organising and browsing your e-book collection, backed
 by a flexible database layer that supports PostgreSQL, MySQL, MariaDB, and SQLite.
 
+![BookBoss library view showing all books](Screenshots/Books.png)
+
 ## Features
 
 ### Library
@@ -33,6 +35,8 @@ by a flexible database layer that supports PostgreSQL, MySQL, MariaDB, and SQLit
 - Review incoming books before they enter the library (approve or reject)
 - Cover art fetched automatically from the most confident provider match
 - Manual scan trigger from the UI
+
+![Reviewing the metadata of an incoming book before adding it to the library](Screenshots/Review%20Incoming%20Book.png)
 
 ### Shelves
 
