@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.41](https://github.com/szinn/BookBoss/compare/v0.8.40..v0.8.41) - 2026-12-06
+
+### Features
+
+- _(core)_ Resolve OIDC logins by (iss, sub) with first-use linking - ([9574b26](https://github.com/szinn/BookBoss/commit/9574b2638362df8bf5ec0f48eefd9e41eb550190))
+- _(database)_ Store OIDC (iss, sub) identity on users - ([c8433ea](https://github.com/szinn/BookBoss/commit/c8433ea26c6d24502137e901cfb6788155b2a728))
+- _(frontend)_ Keep user dialog open when clearing SSO link - ([a84c4b1](https://github.com/szinn/BookBoss/commit/a84c4b10e32b9ffba0216d3ca30d450553fd851a))
+- _(frontend)_ Show and clear SSO link in admin users (BB-26) - ([e192fb4](https://github.com/szinn/BookBoss/commit/e192fb4ffb721c4a46f546d83ae24216851a4753))
+- _(frontend)_ Resolve OIDC callback by (iss, sub) (BB-26) - ([42c10f1](https://github.com/szinn/BookBoss/commit/42c10f1a4bf934bdbe8906116532e258d4f8075b))
+
+### Bug Fixes
+
+- _(cli)_ Sign release commit before tagging and push tag via jj - ([0c8976c](https://github.com/szinn/BookBoss/commit/0c8976ce0d3dce731393d2ff825a4e78f430ccb2))
+- _(core)_ Address BB-26 final review - ([a8cad49](https://github.com/szinn/BookBoss/commit/a8cad49530b828789c5f48bf863d7835f29bff5e))
+- _(database)_ Bump user version when linking or clearing SSO identity - ([f99f492](https://github.com/szinn/BookBoss/commit/f99f492f5288045ae7616764e34e86bc931e82b7))
+
+### Refactor
+
+- _(core)_ Fix clippy unnecessary_to_owned in health tests - ([24b1767](https://github.com/szinn/BookBoss/commit/24b1767e72942dcfcb82ec0b9e55d68074be8e5b))
+
+### Documentation
+
+- Add screenshots to README - ([65d22b6](https://github.com/szinn/BookBoss/commit/65d22b6bacc02134cda5351a22384f4609e2cf59))
+- Fix stale Claude instruction files - ([738a27e](https://github.com/szinn/BookBoss/commit/738a27e08bdc6d0fe24b1d551539fd42c90a4259))
+
+### Miscellaneous Tasks
+
+- Publish multi-arch image via native per-arch builds and manifest merge (BB-27) - ([9ec14c9](https://github.com/szinn/BookBoss/commit/9ec14c944f4350b66121dbb148a40b0cd564df70))
+- Make Dockerfile build for amd64 and arm64 via TARGETARCH (BB-27) - ([7a5dc9d](https://github.com/szinn/BookBoss/commit/7a5dc9db0146d14777f776b2895db67f7382b517))
+
 ## [0.8.40](https://github.com/szinn/BookBoss/compare/v0.8.39..v0.8.40) - 2026-10-24
 
 ### Bug Fixes
