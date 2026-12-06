@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use derive_builder::Builder;
 
-use crate::Error;
+use crate::{Error, user::User};
 
 #[derive(Debug, Clone, Builder)]
 pub struct Session {
@@ -27,4 +27,19 @@ impl NewSession {
             expires_at,
         })
     }
+}
+
+/// Result of resolving an OIDC login against BookBoss users.
+#[derive(Debug, Clone)]
+pub enum OidcLoginOutcome {
+    /// Matched by `(iss, sub)`.
+    LoggedIn(User),
+    /// Matched by email; the identity was stored now.
+    Linked(User),
+    /// No `(iss, sub)` match and no email match.
+    NoSuchUser,
+    /// No `(iss, sub)` match and no usable email.
+    MissingEmail,
+    /// Email matched a user linked to another identity (including a lost race).
+    AlreadyLinked(User),
 }

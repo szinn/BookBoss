@@ -17,6 +17,7 @@ pub trait UserService: Send + Sync {
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error>;
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error>;
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<(), Error>;
 }
 
 pub(crate) struct UserServiceImpl {
@@ -76,6 +77,10 @@ impl UserService for UserServiceImpl {
 
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error> {
         with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_id(tx, token.id()).await)
+    }
+
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<(), Error> {
+        with_transaction!(self, user_repository, |tx| user_repository.clear_oidc_identity(tx, id).await)
     }
 
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error> {
@@ -420,6 +425,34 @@ mod tests {
         let svc = create_service(user_repo);
 
         let result = svc.find_by_username("alice").await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+    }
+
+    // ─── clear_oidc_identity ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_success() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_clear_oidc_identity()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let svc = create_service(user_repo);
+
+        svc.clear_oidc_identity(7).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_propagates_error() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_clear_oidc_identity()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::NotFound)) }));
+        let svc = create_service(user_repo);
+
+        let result = svc.clear_oidc_identity(7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
     }
