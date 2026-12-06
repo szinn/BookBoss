@@ -132,7 +132,7 @@ mod tests {
         svc.register_task(sample_config());
 
         let due = svc.due_tasks().await;
-        assert!(due.contains(&"health.test".to_string()));
+        assert!(due.iter().any(|i| i == "health.test"));
     }
 
     #[tokio::test]

@@ -245,12 +245,12 @@ mod tests {
         let state = state_with_samples();
 
         let due = state.due_tasks();
-        assert!(!due.contains(&"health.periodic".to_string()));
+        assert!(!due.iter().any(|i| i == "health.periodic"));
 
         state.mark_due_now("health.periodic");
 
         let due = state.due_tasks();
-        assert!(due.contains(&"health.periodic".to_string()));
+        assert!(due.iter().any(|i| i == "health.periodic"));
     }
 
     #[test]
@@ -258,11 +258,11 @@ mod tests {
         let state = HealthTaskState::new();
         state.register_task(manual_config());
 
-        assert!(!state.due_tasks().contains(&"health.manual".to_string()));
+        assert!(!state.due_tasks().iter().any(|i| i == "health.manual"));
 
         state.mark_due_now("health.manual");
 
-        assert!(state.due_tasks().contains(&"health.manual".to_string()));
+        assert!(state.due_tasks().iter().any(|i| i == "health.manual"));
     }
 
     #[test]
@@ -271,7 +271,7 @@ mod tests {
         state.register_task(manual_config());
 
         state.mark_due_now("health.manual");
-        assert!(state.due_tasks().contains(&"health.manual".to_string()));
+        assert!(state.due_tasks().iter().any(|i| i == "health.manual"));
 
         state.mark_run("health.manual");
 
@@ -279,6 +279,6 @@ mod tests {
         let manual = tasks.iter().find(|t| t.job_type == "health.manual").unwrap();
         assert!(manual.next_run_at.is_none());
         assert!(manual.last_run_at.is_some());
-        assert!(!state.due_tasks().contains(&"health.manual".to_string()));
+        assert!(!state.due_tasks().iter().any(|i| i == "health.manual"));
     }
 }
