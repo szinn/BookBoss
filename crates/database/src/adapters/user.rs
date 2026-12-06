@@ -5,7 +5,7 @@ use bb_core::{
     user::{NewUser, OidcIdentity, User, UserId, UserRepository, UserToken},
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ExprTrait, ModelTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 
 use crate::{
     entities::{prelude, users},
@@ -221,11 +221,12 @@ impl UserRepository for UserRepositoryAdapter {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
         // Single conditional UPDATE so an existing link is never overwritten.
-        // `version` is intentionally not bumped: `update_user` ignores these
-        // columns, so there is no lost-update risk.
+        // `update_many` bypasses `before_save`, so bump `version` and set
+        // `updated_at` explicitly.
         let result = prelude::Users::update_many()
             .col_expr(users::Column::OidcIssuer, Expr::value(identity.issuer.as_str()))
             .col_expr(users::Column::OidcSubject, Expr::value(identity.subject.as_str()))
+            .col_expr(users::Column::Version, Expr::col(users::Column::Version).add(1))
             .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now().fixed_offset()))
             .filter(users::Column::Id.eq(id as i64))
             .filter(users::Column::OidcSubject.is_null())
@@ -243,9 +244,12 @@ impl UserRepository for UserRepositoryAdapter {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
         // rows_affected is not inspected: MySQL reports 0 for no-op updates.
+        // `update_many` bypasses `before_save`, so bump `version` and set
+        // `updated_at` explicitly.
         prelude::Users::update_many()
             .col_expr(users::Column::OidcIssuer, Expr::value(Option::<String>::None))
             .col_expr(users::Column::OidcSubject, Expr::value(Option::<String>::None))
+            .col_expr(users::Column::Version, Expr::col(users::Column::Version).add(1))
             .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now().fixed_offset()))
             .filter(users::Column::Id.eq(id as i64))
             .exec(transaction)
@@ -683,6 +687,76 @@ mod tests {
         let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
         assert_eq!(reread.full_name, "Alice Changed");
         assert_eq!(reread.oidc_identity, Some(identity));
+    }
+
+    #[tokio::test]
+    async fn test_link_oidc_identity_bumps_version() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+
+        svc.user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.version, alice.version + 1);
+    }
+
+    #[tokio::test]
+    async fn test_link_oidc_identity_no_op_does_not_bump_version() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        svc.user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+        let linked = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+
+        let relinked = svc
+            .user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "xyz"))
+            .await
+            .unwrap();
+
+        assert!(!relinked);
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.version, linked.version);
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_bumps_version() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        svc.user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+        let linked = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+
+        svc.user_repository().clear_oidc_identity(&*tx, alice.id).await.unwrap();
+
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.version, linked.version + 1);
+    }
+
+    #[tokio::test]
+    async fn test_update_user_with_version_from_before_link_conflicts() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let mut stale = add(&svc, &*tx, "alice").await;
+        svc.user_repository()
+            .link_oidc_identity(&*tx, stale.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+
+        stale.full_name = "Alice Changed".to_string();
+        let result = svc.user_repository().update_user(&*tx, stale).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))));
     }
 
     // ─── list_users ──────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    Error,
+    Error, RepositoryError,
     auth::{NewSession, OidcLoginOutcome, Session},
     repository::RepositoryService,
     types::EmailAddress,
@@ -84,7 +84,7 @@ impl AuthService for AuthServiceImpl {
             let Some(email) = email else {
                 return Ok(OidcLoginOutcome::MissingEmail);
             };
-            let Some(mut user) = user_repository.find_by_email(tx, &email).await? else {
+            let Some(user) = user_repository.find_by_email(tx, &email).await? else {
                 return Ok(OidcLoginOutcome::NoSuchUser);
             };
             if user.oidc_identity.is_some() {
@@ -98,8 +98,12 @@ impl AuthService for AuthServiceImpl {
                     _ => Ok(OidcLoginOutcome::AlreadyLinked(user)),
                 };
             }
-            user.oidc_identity = Some(identity.clone());
-            Ok(OidcLoginOutcome::Linked(user))
+            // Re-read so the returned user carries the bumped `version`.
+            let linked = user_repository
+                .find_by_id(tx, user.id)
+                .await?
+                .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+            Ok(OidcLoginOutcome::Linked(linked))
         })
     }
 
@@ -543,12 +547,23 @@ mod tests {
             .withf(move |_, id, identity| *id == 1 && *identity == expected)
             .times(1)
             .returning(|_, _, _| Box::pin(async { Ok(true) }));
+        // The link bumps `version`, so the service must return the re-read row.
+        let mut linked = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        linked.version = 2;
+        linked.oidc_identity = Some(oidc_identity("sub-1"));
+        repo.expect_find_by_id().withf(|_, id| *id == 1).times(1).returning(move |_, _| {
+            let linked = linked.clone();
+            Box::pin(async move { Ok(Some(linked)) })
+        });
         let svc = create_login_service(repo);
 
         let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
 
         match result {
-            OidcLoginOutcome::Linked(u) => assert_eq!(u.oidc_identity, Some(oidc_identity("sub-1"))),
+            OidcLoginOutcome::Linked(u) => {
+                assert_eq!(u.oidc_identity, Some(oidc_identity("sub-1")));
+                assert_eq!(u.version, 2);
+            }
             other => panic!("expected Linked, got {other:?}"),
         }
     }
