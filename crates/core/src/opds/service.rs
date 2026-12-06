@@ -250,6 +250,7 @@ mod tests {
             email_address: EmailAddress::new("alice@example.com").unwrap(),
             capabilities: HashSet::from([Capability::OpdsAccess]),
             change_password_on_login: false,
+            oidc_identity: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

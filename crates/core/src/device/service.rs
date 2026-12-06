@@ -662,6 +662,7 @@ mod tests {
             email_address: crate::types::EmailAddress::new("test@example.com").unwrap(),
             capabilities: Default::default(),
             change_password_on_login: false,
+            oidc_identity: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

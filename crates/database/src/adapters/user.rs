@@ -2,10 +2,10 @@ use bb_core::{
     Error, RepositoryError,
     repository::Transaction,
     types::EmailAddress,
-    user::{NewUser, User, UserId, UserRepository, UserToken},
+    user::{NewUser, OidcIdentity, User, UserId, UserRepository, UserToken},
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 
 use crate::{
     entities::{prelude, users},
@@ -18,6 +18,10 @@ impl From<users::Model> for User {
         let token = UserToken::new(model.id as u64);
         let email_address = EmailAddress::new(model.email_address).expect("database email should be valid");
         let capabilities = serde_json::from_str(&model.capabilities).unwrap_or_default();
+        let oidc_identity = match (model.oidc_issuer, model.oidc_subject) {
+            (Some(issuer), Some(subject)) => Some(OidcIdentity { issuer, subject }),
+            _ => None,
+        };
 
         Self {
             id: model.id as u64,
@@ -29,6 +33,7 @@ impl From<users::Model> for User {
             email_address,
             capabilities,
             change_password_on_login: model.change_password_on_login,
+            oidc_identity,
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
         }
@@ -61,6 +66,8 @@ impl UserRepository for UserRepositoryAdapter {
             email_address: Set(user.email_address.into_inner()),
             capabilities: Set(capabilities),
             change_password_on_login: Set(user.change_password_on_login),
+            oidc_issuer: Set(None),
+            oidc_subject: Set(None),
             version: Set(0),
             created_at: Set(now.into()),
             updated_at: Set(now.into()),
@@ -194,6 +201,59 @@ impl UserRepository for UserRepositoryAdapter {
             .map_err(handle_dberr)?
             .map(Into::into))
     }
+
+    async fn find_by_oidc_identity(&self, transaction: &dyn Transaction, identity: &OidcIdentity) -> Result<Option<User>, Error> {
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+
+        Ok(prelude::Users::find()
+            .filter(users::Column::OidcIssuer.eq(identity.issuer.as_str()))
+            .filter(users::Column::OidcSubject.eq(identity.subject.as_str()))
+            .one(transaction)
+            .await
+            .map_err(handle_dberr)?
+            .map(Into::into))
+    }
+
+    async fn link_oidc_identity(&self, transaction: &dyn Transaction, id: UserId, identity: &OidcIdentity) -> Result<bool, Error> {
+        if id == 0 {
+            return Err(Error::InvalidId(id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+
+        // Single conditional UPDATE so an existing link is never overwritten.
+        // `version` is intentionally not bumped: `update_user` ignores these
+        // columns, so there is no lost-update risk.
+        let result = prelude::Users::update_many()
+            .col_expr(users::Column::OidcIssuer, Expr::value(identity.issuer.as_str()))
+            .col_expr(users::Column::OidcSubject, Expr::value(identity.subject.as_str()))
+            .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now().fixed_offset()))
+            .filter(users::Column::Id.eq(id as i64))
+            .filter(users::Column::OidcSubject.is_null())
+            .exec(transaction)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(result.rows_affected == 1)
+    }
+
+    async fn clear_oidc_identity(&self, transaction: &dyn Transaction, id: UserId) -> Result<(), Error> {
+        if id == 0 {
+            return Err(Error::InvalidId(id));
+        }
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+
+        // rows_affected is not inspected: MySQL reports 0 for no-op updates.
+        prelude::Users::update_many()
+            .col_expr(users::Column::OidcIssuer, Expr::value(Option::<String>::None))
+            .col_expr(users::Column::OidcSubject, Expr::value(Option::<String>::None))
+            .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now().fixed_offset()))
+            .filter(users::Column::Id.eq(id as i64))
+            .exec(transaction)
+            .await
+            .map_err(handle_dberr)?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -204,7 +264,7 @@ mod tests {
         Error, RepositoryError,
         repository::RepositoryService,
         types::Capability,
-        user::{NewUser, User},
+        user::{NewUser, OidcIdentity, User},
     };
     use sea_orm::Database;
 
@@ -467,6 +527,162 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    // ─── OIDC identity ───────────────────────────────────────────────────────
+
+    fn oidc(issuer: &str, subject: &str) -> OidcIdentity {
+        OidcIdentity {
+            issuer: issuer.to_string(),
+            subject: subject.to_string(),
+        }
+    }
+
+    async fn add(svc: &RepositoryService, tx: &dyn bb_core::repository::Transaction, name: &str) -> User {
+        svc.user_repository()
+            .add_user(
+                tx,
+                NewUser::new(name, "hash", format!("{name}@example.com"), HashSet::new(), name, false).unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_add_user_has_no_oidc_identity() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        let user = add(&svc, &*tx, "alice").await;
+
+        assert_eq!(user.oidc_identity, None);
+    }
+
+    #[tokio::test]
+    async fn test_find_by_oidc_identity_found() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        let identity = oidc("https://idp.example", "abc");
+        svc.user_repository().link_oidc_identity(&*tx, alice.id, &identity).await.unwrap();
+
+        let found = svc.user_repository().find_by_oidc_identity(&*tx, &identity).await.unwrap().unwrap();
+
+        assert_eq!(found.username, "alice");
+        assert_eq!(found.oidc_identity, Some(identity));
+    }
+
+    #[tokio::test]
+    async fn test_find_by_oidc_identity_not_found() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        svc.user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+
+        let other_sub = svc
+            .user_repository()
+            .find_by_oidc_identity(&*tx, &oidc("https://idp.example", "other"))
+            .await
+            .unwrap();
+        let other_iss = svc
+            .user_repository()
+            .find_by_oidc_identity(&*tx, &oidc("https://other.example", "abc"))
+            .await
+            .unwrap();
+
+        assert!(other_sub.is_none());
+        assert!(other_iss.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_link_oidc_identity_links_unlinked_user() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        let identity = oidc("https://idp.example", "abc");
+
+        let linked = svc.user_repository().link_oidc_identity(&*tx, alice.id, &identity).await.unwrap();
+
+        assert!(linked);
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.oidc_identity, Some(identity));
+    }
+
+    #[tokio::test]
+    async fn test_link_oidc_identity_does_not_overwrite_existing() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        let first = oidc("https://idp.example", "abc");
+
+        assert!(svc.user_repository().link_oidc_identity(&*tx, alice.id, &first).await.unwrap());
+        let second = svc
+            .user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "xyz"))
+            .await
+            .unwrap();
+
+        assert!(!second);
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.oidc_identity, Some(first));
+    }
+
+    #[tokio::test]
+    async fn test_link_same_identity_to_second_user_fails() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        let bob = add(&svc, &*tx, "bob").await;
+        let identity = oidc("https://idp.example", "abc");
+        svc.user_repository().link_oidc_identity(&*tx, alice.id, &identity).await.unwrap();
+
+        let result = svc.user_repository().link_oidc_identity(&*tx, bob.id, &identity).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Constraint(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        svc.user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "abc"))
+            .await
+            .unwrap();
+
+        svc.user_repository().clear_oidc_identity(&*tx, alice.id).await.unwrap();
+
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.oidc_identity, None);
+        let relinked = svc
+            .user_repository()
+            .link_oidc_identity(&*tx, alice.id, &oidc("https://idp.example", "new"))
+            .await
+            .unwrap();
+        assert!(relinked);
+    }
+
+    #[tokio::test]
+    async fn test_update_user_preserves_oidc_identity() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let alice = add(&svc, &*tx, "alice").await;
+        let identity = oidc("https://idp.example", "abc");
+        svc.user_repository().link_oidc_identity(&*tx, alice.id, &identity).await.unwrap();
+
+        let mut user = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        user.full_name = "Alice Changed".to_string();
+        user.email_address = bb_core::types::EmailAddress::new("changed@example.com").unwrap();
+        user.oidc_identity = None;
+        svc.user_repository().update_user(&*tx, user).await.unwrap();
+
+        let reread = svc.user_repository().find_by_id(&*tx, alice.id).await.unwrap().unwrap();
+        assert_eq!(reread.full_name, "Alice Changed");
+        assert_eq!(reread.oidc_identity, Some(identity));
     }
 
     // ─── list_users ──────────────────────────────────────────────────────────

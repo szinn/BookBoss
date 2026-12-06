@@ -17,6 +17,14 @@ define_token_prefix!(UserTokenPrefix, "U_");
 pub type UserId = u64;
 pub type UserToken = Token<UserTokenPrefix, UserId, TokenAlphabet, { i64::MAX as u128 }>;
 
+/// An external OIDC identity, keyed on the issuer and subject (`iss`, `sub`)
+/// claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+}
+
 #[derive(Debug, Clone, Builder)]
 pub struct User {
     pub id: UserId,
@@ -30,6 +38,8 @@ pub struct User {
     pub capabilities: Capabilities,
     #[builder(default = "false")]
     pub change_password_on_login: bool,
+    #[builder(default)]
+    pub oidc_identity: Option<OidcIdentity>,
     #[builder(default = "Utc::now()")]
     pub created_at: DateTime<Utc>,
     #[builder(default = "Utc::now()")]
@@ -50,6 +60,7 @@ impl Default for User {
             email_address: EmailAddress::new("default@example.com").expect("default email is valid"),
             capabilities: HashSet::new(),
             change_password_on_login: false,
+            oidc_identity: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

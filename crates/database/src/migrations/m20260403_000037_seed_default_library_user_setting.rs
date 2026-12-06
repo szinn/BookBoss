@@ -1,6 +1,6 @@
 use bb_core::library::ALL_BOOKS_LIBRARY_TOKEN;
 use chrono::Utc;
-use sea_orm::{ActiveValue::Set, EntityTrait};
+use sea_orm::{ActiveValue::Set, EntityTrait, QuerySelect};
 use sea_orm_migration::prelude::*;
 
 use crate::entities::{prelude, user_settings, users};
@@ -13,7 +13,9 @@ impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
 
-        let all_users = prelude::Users::find().all(db).await?;
+        // Select only `id`: this migration runs before later users columns
+        // exist.
+        let all_users: Vec<i64> = prelude::Users::find().select_only().column(users::Column::Id).into_tuple().all(db).await?;
 
         if all_users.is_empty() {
             return Ok(());
@@ -22,8 +24,8 @@ impl MigrationTrait for Migration {
         let now = Utc::now();
         let models: Vec<user_settings::ActiveModel> = all_users
             .into_iter()
-            .map(|u: users::Model| user_settings::ActiveModel {
-                user_id: Set(u.id),
+            .map(|id| user_settings::ActiveModel {
+                user_id: Set(id),
                 key: Set("default_library".to_owned()),
                 value: Set(ALL_BOOKS_LIBRARY_TOKEN.to_string()),
                 created_at: Set(now.into()),

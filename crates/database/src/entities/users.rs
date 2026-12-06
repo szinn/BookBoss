@@ -19,6 +19,8 @@ pub struct Model {
     pub email_address: String,
     pub capabilities: String,
     pub change_password_on_login: bool,
+    pub oidc_issuer: Option<String>,
+    pub oidc_subject: Option<String>,
     pub version: i64,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
