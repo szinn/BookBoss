@@ -734,6 +734,8 @@ pub(crate) fn UsersSection(is_super_admin: bool, current_user_token: String) -> 
                     modal_target.set(None);
                     *refresh.write() += 1;
                 },
+                // Reload the list in the background without closing the modal.
+                on_sso_cleared: move || *refresh.write() += 1,
             }
         }
 
@@ -811,7 +813,14 @@ impl RoleChoice {
 }
 
 #[component]
-fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool, on_close: EventHandler<()>, on_saved: EventHandler<()>) -> Element {
+fn UserModal(
+    editing: Option<UserAdminRow>,
+    is_self: bool,
+    is_super_admin: bool,
+    on_close: EventHandler<()>,
+    on_saved: EventHandler<()>,
+    on_sso_cleared: EventHandler<()>,
+) -> Element {
     let is_edit = editing.is_some();
 
     let initial_role = editing.as_ref().map_or(RoleChoice::User, |r| RoleChoice::from_caps(&r.capabilities));
@@ -838,7 +847,8 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
     let mut saving = use_signal(|| false);
     let mut generating = use_signal(|| false);
     let mut confirm_clear_sso = use_signal(|| false);
-    let sso_issuer: Option<String> = editing.as_ref().and_then(|r| r.sso_issuer.clone());
+    let mut sso_linked = use_signal(|| editing.as_ref().is_some_and(|r| r.sso_issuer.is_some()));
+    let mut clearing_sso = use_signal(|| false);
     let edit_token_for_sso = editing.as_ref().map(|r| r.token.clone());
 
     // Library assignment state
@@ -985,8 +995,19 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                     if is_edit {
                         div { class: "mb-4",
                             label { class: "block text-sm font-medium text-gray-700 mb-1 dark:text-slate-300", "SSO" }
-                            if let Some(issuer) = sso_issuer.clone() {
-                                p { class: "text-sm text-gray-700 dark:text-slate-300", "● Linked · {issuer}" }
+                            if sso_linked() {
+                                div { class: "flex items-center justify-between gap-2",
+                                    p { class: "text-sm text-gray-700 dark:text-slate-300", "Linked via SSO" }
+                                    if !confirm_clear_sso() {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
+                                            disabled: saving() || clearing_sso(),
+                                            onclick: move |_| confirm_clear_sso.set(true),
+                                            "Clear link"
+                                        }
+                                    }
+                                }
                                 if confirm_clear_sso() {
                                     div { class: "mt-2 p-3 bg-red-50 border border-red-200 rounded-lg dark:bg-red-900/30 dark:border-red-800",
                                         p { class: "text-sm text-red-700 mb-2 dark:text-red-400",
@@ -996,19 +1017,21 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                                             button {
                                                 r#type: "button",
                                                 class: "px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
-                                                disabled: saving,
+                                                disabled: saving() || clearing_sso(),
                                                 onclick: move |_| {
                                                     let Some(tok) = edit_token_for_sso.clone() else { return; };
                                                     error_msg.set(None);
-                                                    saving.set(true);
+                                                    clearing_sso.set(true);
                                                     spawn(async move {
                                                         match admin_clear_user_sso(tok).await {
-                                                            Ok(()) => on_saved.call(()),
-                                                            Err(e) => {
-                                                                error_msg.set(Some(e.to_string()));
-                                                                saving.set(false);
+                                                            Ok(()) => {
+                                                                sso_linked.set(false);
+                                                                confirm_clear_sso.set(false);
+                                                                on_sso_cleared.call(());
                                                             }
+                                                            Err(e) => error_msg.set(Some(e.to_string())),
                                                         }
+                                                        clearing_sso.set(false);
                                                     });
                                                 },
                                                 "Confirm clear"
@@ -1016,23 +1039,15 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                                             button {
                                                 r#type: "button",
                                                 class: "px-3 py-1.5 text-sm font-medium text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 dark:text-slate-300 dark:border-slate-600 dark:hover:bg-slate-700",
-                                                disabled: saving,
+                                                disabled: saving() || clearing_sso(),
                                                 onclick: move |_| confirm_clear_sso.set(false),
                                                 "Cancel"
                                             }
                                         }
                                     }
-                                } else {
-                                    button {
-                                        r#type: "button",
-                                        class: "mt-2 px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
-                                        disabled: saving,
-                                        onclick: move |_| confirm_clear_sso.set(true),
-                                        "Clear SSO link"
-                                    }
                                 }
                             } else {
-                                p { class: "text-sm text-gray-500 dark:text-slate-400", "○ Not linked" }
+                                p { class: "text-sm text-gray-500 dark:text-slate-400", "Not linked via SSO" }
                             }
                         }
                     }
