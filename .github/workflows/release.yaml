@@ -16,20 +16,28 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
-jobs:
-  build:
-    name: Build BookBoss
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - name: Setup Tools
-        shell: bash
-        run: |
-          sudo apt-get -qq update && \
-          sudo apt-get -qq install --no-install-recommends -y curl unzip gcc g++ git
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/bookboss
 
+jobs:
+  # Build each architecture natively (no QEMU) and push it by digest only.
+  build:
+    name: Build BookBoss (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -48,37 +56,116 @@ jobs:
         run: |
           if test "$GITHUB_EVENT_NAME" == "workflow_dispatch"; then
             echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "tag_version=bookboss:${{ inputs.version }}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=$(echo $GITHUB_REF | cut -d / -f 3)" >> "$GITHUB_OUTPUT"
-            echo "tag_version=bookboss:$(echo $GITHUB_REF | cut -d / -f 3)" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
-      # - name: Setup QEMU
-      #   uses: docker/setup-qemu-action@68827325e0b33c7199eb31dd4e31fbe9023e06e3 # v3.0.0
-
       - name: Setup Docker Buildx
-        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build container image
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           build-args: |-
             VERSION=${{ steps.vars.outputs.version }}
           context: .
-          platforms: linux/amd64 # load does not support muti-arch https://github.com/docker/buildx/issues/290
           file: Dockerfile
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/${{ steps.vars.outputs.tag_version }}
-            ghcr.io/${{ github.repository_owner }}/bookboss:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitch the per-arch digests into one multi-arch manifest list.
+  merge:
+    name: Publish multi-arch manifest
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Setup workflow Variables
+        id: vars
+        shell: bash
+        run: |
+          if test "$GITHUB_EVENT_NAME" == "workflow_dispatch"; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        shell: bash
+        run: |
+          tags=(-t "${IMAGE}:${{ steps.vars.outputs.version }}")
+          # Only real version-tag pushes move `latest`; manual test runs never do.
+          if test "$GITHUB_EVENT_NAME" == "push"; then
+            tags+=(-t "${IMAGE}:latest")
+          fi
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+      - name: Inspect image
+        shell: bash
+        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.vars.outputs.version }}"
+
+  # Create the GitHub release once, only after every architecture published.
+  release:
+    name: Create GitHub release
+    needs: merge
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup workflow Variables
+        id: vars
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Extract release notes
-        id: release_notes
-        if: github.event_name == 'push'
         shell: bash
         run: |
           BARE_VERSION="$(echo '${{ steps.vars.outputs.version }}' | sed 's/^v//')"
@@ -90,7 +177,6 @@ jobs:
           ' CHANGELOG.md > release_notes.md
 
       - name: Create GitHub Release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
         run: |
