@@ -326,9 +326,9 @@ async fn start_handler(Extension(cell): Extension<Arc<OidcClientCell>>) -> axum:
 
 /// Handles the OIDC callback. Validates state via lookup in the in-flight
 /// state store, exchanges code for tokens, validates the ID token, matches
-/// the email claim against a BookBoss user, and creates a session on success.
-/// All failures redirect to `/?login_failed=1` after logging the cause via
-/// `tracing::error!`.
+/// the `(iss, sub)` identity against a BookBoss user (linking an unlinked
+/// account by email on first SSO login), and creates a session on success.
+/// All failures redirect to `/?login_failed=1` after logging the cause.
 #[allow(
     clippy::too_many_lines,
     reason = "OIDC validation flow is sequential — splitting hides the security-sensitive ordering"
@@ -433,46 +433,68 @@ async fn callback_handler(
         "OIDC callback: ID token validated"
     );
 
-    // ── Extract email claim ───────────────────────────────────────────────
-    // email_verified is intentionally NOT checked — the admin controls BookBoss
-    // accounts.
-    let Some(email_claim) = claims.email() else {
-        tracing::error!(
-            sub = %claims.subject().as_str(),
-            "OIDC callback: ID token has no email claim — check IdP scope mapping (need `email` scope)"
-        );
-        return failure_redirect();
+    // ── Resolve BookBoss user by (iss, sub) ───────────────────────────────
+    // The email claim is used only to link an unlinked account on first SSO
+    // login. `email_verified` is deliberately ignored because IdPs report it
+    // inconsistently (Kanidm always `true`, authentik >= 2025.10 defaults to
+    // `false`).
+    let identity = bb_core::user::OidcIdentity {
+        issuer: claims.issuer().as_str().to_owned(),
+        subject: claims.subject().as_str().to_owned(),
     };
-    tracing::info!(email_claim = %email_claim.as_str(), "OIDC callback: email claim extracted");
-
-    let email = match bb_core::types::EmailAddress::new(email_claim.as_str()) {
-        Ok(e) => e,
+    let email = claims.email().and_then(|claim| match bb_core::types::EmailAddress::new(claim.as_str()) {
+        Ok(e) => Some(e),
         Err(e) => {
-            tracing::error!(error = %e, email_claim = %email_claim.as_str(), "OIDC callback: email claim is malformed");
-            return failure_redirect();
+            tracing::warn!(error = %e, email_claim = %claim.as_str(), "OIDC callback: email claim is malformed — ignoring");
+            None
         }
-    };
+    });
 
-    // ── Look up BookBoss user ─────────────────────────────────────────────
-    let user = match core_services.auth_service.is_valid_email(&email).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
+    let iss = identity.issuer.clone();
+    let sub = identity.subject.clone();
+    let email_for_log = email.clone();
+    match core_services.auth_service.resolve_oidc_login(identity, email).await {
+        Ok(bb_core::auth::OidcLoginOutcome::LoggedIn(user)) => {
+            auth_session.login_user(user.id);
+            tracing::info!(username = %user.username, "OIDC callback: login succeeded");
+            Redirect::to("/").into_response()
+        }
+        Ok(bb_core::auth::OidcLoginOutcome::Linked(user)) => {
+            auth_session.login_user(user.id);
+            tracing::info!(username = %user.username, iss = %iss, sub = %sub, "OIDC callback: linked SSO identity to user");
+            Redirect::to("/").into_response()
+        }
+        Ok(bb_core::auth::OidcLoginOutcome::NoSuchUser) => {
             tracing::error!(
-                email = %email,
+                email = ?email_for_log,
+                iss = %iss,
+                sub = %sub,
                 "OIDC callback: no BookBoss user with this email — check that a BookBoss user has this exact email_address (case-sensitive)"
             );
-            return failure_redirect();
+            failure_redirect()
+        }
+        Ok(bb_core::auth::OidcLoginOutcome::MissingEmail) => {
+            tracing::error!(
+                iss = %iss,
+                sub = %sub,
+                "OIDC callback: not linked and no usable email claim — need `email` scope"
+            );
+            failure_redirect()
+        }
+        Ok(bb_core::auth::OidcLoginOutcome::AlreadyLinked(user)) => {
+            tracing::warn!(
+                username = %user.username,
+                iss = %iss,
+                sub = %sub,
+                "OIDC callback: account is linked to a different SSO identity; an admin can clear it in Settings → Users"
+            );
+            failure_redirect()
         }
         Err(e) => {
             tracing::error!(error = %e, "OIDC callback: user lookup failed");
-            return failure_redirect();
+            failure_redirect()
         }
-    };
-
-    // ── Create session ────────────────────────────────────────────────────
-    auth_session.login_user(user.id);
-    tracing::info!(username = %user.username, email = %email, "OIDC callback: login succeeded");
-    Redirect::to("/").into_response()
+    }
 }
 
 fn failure_redirect() -> axum::response::Response {
