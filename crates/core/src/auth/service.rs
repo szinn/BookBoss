@@ -91,7 +91,12 @@ impl AuthService for AuthServiceImpl {
                 return Ok(OidcLoginOutcome::AlreadyLinked(user));
             }
             if !user_repository.link_oidc_identity(tx, user.id, &identity).await? {
-                return Ok(OidcLoginOutcome::AlreadyLinked(user));
+                // A concurrent login may have linked this same identity to this
+                // same user.
+                return match user_repository.find_by_oidc_identity(tx, &identity).await? {
+                    Some(linked) if linked.id == user.id => Ok(OidcLoginOutcome::LoggedIn(linked)),
+                    _ => Ok(OidcLoginOutcome::AlreadyLinked(user)),
+                };
             }
             user.oidc_identity = Some(identity.clone());
             Ok(OidcLoginOutcome::Linked(user))
@@ -564,6 +569,33 @@ mod tests {
         let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
 
         assert!(matches!(result, OidcLoginOutcome::AlreadyLinked(_)));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_oidc_login_same_identity_lost_race_logs_in() {
+        let user = crate::user::User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+        let mut linked = user.clone();
+        linked.oidc_identity = Some(oidc_identity("sub-1"));
+        let mut repo = MockUserRepository::new();
+        let mut seq = mockall::Sequence::new();
+        repo.expect_find_by_oidc_identity()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _| Box::pin(async { Ok(None) }));
+        repo.expect_find_by_email().returning(move |_, _| {
+            let user = user.clone();
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        repo.expect_link_oidc_identity().returning(|_, _, _| Box::pin(async { Ok(false) }));
+        repo.expect_find_by_oidc_identity().times(1).in_sequence(&mut seq).returning(move |_, _| {
+            let linked = linked.clone();
+            Box::pin(async move { Ok(Some(linked)) })
+        });
+        let svc = create_login_service(repo);
+
+        let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await.unwrap();
+
+        assert!(matches!(result, OidcLoginOutcome::LoggedIn(u) if u.oidc_identity == Some(oidc_identity("sub-1"))));
     }
 
     #[tokio::test]

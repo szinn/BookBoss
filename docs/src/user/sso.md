@@ -22,15 +22,27 @@ falls back to username/password.
 
 ## How User Matching Works
 
-BookBoss matches the IdP user to a local BookBoss account by **email address**:
+BookBoss matches the IdP user to a local BookBoss account using the IdP identity
+(issuer + subject), linking it on first login:
 
 1. The user clicks **Sign in with SSO** and authenticates with the IdP.
-2. The IdP returns an ID token containing the `email` claim.
-3. BookBoss looks up a user account with that exact email address (case-sensitive match).
-4. If a match is found, the user is logged in. If not, the login fails.
+2. If the IdP identity (issuer + subject) is already linked to a BookBoss account, that user is
+   logged in. The email address no longer matters from this point on.
+3. Otherwise, BookBoss looks up a user account with the exact email address from the `email`
+   claim (case-sensitive match) and links the IdP identity to it. The user is then logged in.
+4. If no account matches, or the matching account is already linked to a different IdP identity,
+   the login fails.
 
 > BookBoss does not auto-provision users. The matching account must already exist — create it
 > from **Settings → Users** before the user attempts SSO login for the first time.
+
+> The `email_verified` claim is ignored.
+
+### Upgrading
+
+Upgrading to a version with identity-based matching clears all web sessions (Kobo and OPDS
+access are unaffected). Sign in via SSO immediately after upgrading so your own (admin)
+account is linked first.
 
 ## Registering BookBoss with Your IdP
 
@@ -97,6 +109,9 @@ the login page.
   user has `alice@example.com`, the match will fail.
 - Confirm the IdP is releasing the `email` claim in the ID token (some IdPs require this to be
   explicitly mapped to the client).
+- If the logs say the account is linked to a different SSO identity, an admin can clear the
+  link in **Settings → Users →** edit the user **→ Clear SSO link**. The next SSO login relinks
+  the account.
 
 **Discovery or token exchange errors**
 

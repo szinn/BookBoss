@@ -1,6 +1,8 @@
 use bb_core::{
+    Error, RepositoryError,
     repository::{read_only_transaction, transaction},
     shelf::{NewShelf, ShelfType},
+    user::OidcIdentity,
 };
 
 use crate::{fixtures, setup};
@@ -59,4 +61,63 @@ async fn delete_user_removes_personal_library_and_owned_shelves() {
     .unwrap();
 
     assert!(found_shelf.is_none(), "shelf should be deleted with the user");
+}
+
+/// OIDC identity link lifecycle works on every backend: link, find, relink
+/// is a no-op, a second user cannot take the same identity, clear.
+#[tokio::test]
+async fn oidc_identity_link_find_conflict_clear() {
+    let ctx = setup().await;
+    let alice = fixtures::insert_user(&ctx.repos, "oidc_alice").await;
+    let bob = fixtures::insert_user(&ctx.repos, "oidc_bob").await;
+    let identity = OidcIdentity {
+        issuer: "https://idp.example.com".to_string(),
+        subject: "sub-1".to_string(),
+    };
+    let repo = ctx.repos.user_repository().clone();
+
+    let linked = transaction(&**ctx.repos.repository(), |tx| {
+        let (repo, identity) = (repo.clone(), identity.clone());
+        Box::pin(async move { repo.link_oidc_identity(tx, alice.id, &identity).await })
+    })
+    .await
+    .unwrap();
+    assert!(linked);
+
+    let found = read_only_transaction(&**ctx.repos.repository(), |tx| {
+        let (repo, identity) = (repo.clone(), identity.clone());
+        Box::pin(async move { repo.find_by_oidc_identity(tx, &identity).await })
+    })
+    .await
+    .unwrap();
+    assert_eq!(found.map(|u| u.id), Some(alice.id));
+
+    let relinked = transaction(&**ctx.repos.repository(), |tx| {
+        let (repo, identity) = (repo.clone(), identity.clone());
+        Box::pin(async move { repo.link_oidc_identity(tx, alice.id, &identity).await })
+    })
+    .await
+    .unwrap();
+    assert!(!relinked, "linking an already-linked user must return false");
+
+    let conflict = transaction(&**ctx.repos.repository(), |tx| {
+        let (repo, identity) = (repo.clone(), identity.clone());
+        Box::pin(async move { repo.link_oidc_identity(tx, bob.id, &identity).await })
+    })
+    .await;
+    assert!(matches!(conflict, Err(Error::RepositoryError(RepositoryError::Constraint(_)))));
+
+    transaction(&**ctx.repos.repository(), |tx| {
+        let repo = repo.clone();
+        Box::pin(async move { repo.clear_oidc_identity(tx, alice.id).await })
+    })
+    .await
+    .unwrap();
+    let found = read_only_transaction(&**ctx.repos.repository(), |tx| {
+        let (repo, identity) = (repo.clone(), identity.clone());
+        Box::pin(async move { repo.find_by_oidc_identity(tx, &identity).await })
+    })
+    .await
+    .unwrap();
+    assert!(found.is_none());
 }

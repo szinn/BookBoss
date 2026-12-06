@@ -830,6 +830,7 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
     let mut username = use_signal(|| editing.as_ref().map(|r| r.username.clone()).unwrap_or_default());
     let mut full_name = use_signal(|| editing.as_ref().map(|r| r.full_name.clone()).unwrap_or_default());
     let mut email = use_signal(|| editing.as_ref().map(|r| r.email.clone()).unwrap_or_default());
+    let stored_email = editing.as_ref().map(|r| r.email.clone()).unwrap_or_default();
     let mut password = use_signal(String::new);
     let mut role = use_signal(|| initial_role);
     let mut user_caps: Signal<Vec<String>> = use_signal(|| if is_edit { initial_user_caps } else { vec!["OpdsAccess".to_string()] });
@@ -989,7 +990,7 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                                 if confirm_clear_sso() {
                                     div { class: "mt-2 p-3 bg-red-50 border border-red-200 rounded-lg dark:bg-red-900/30 dark:border-red-800",
                                         p { class: "text-sm text-red-700 mb-2 dark:text-red-400",
-                                            "Their next SSO login will link whichever identity signs in with {email()}."
+                                            "Their next SSO login will link whichever identity signs in with {stored_email}."
                                         }
                                         div { class: "flex gap-2",
                                             button {

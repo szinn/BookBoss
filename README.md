@@ -144,7 +144,11 @@ Register BookBoss with your IdP using:
 - Grant type: `authorization_code` (with PKCE)
 
 The IdP must release the `email` claim, and a BookBoss user must exist with
-that exact email address (case-sensitive match).
+that exact email address (case-sensitive match). The first SSO login links the
+account to the IdP identity (issuer + subject); after that the identity is used
+and email no longer matters. An admin can clear the link in Settings -> Users.
+Upgrading clears all web sessions, so sign in via SSO right after upgrading to
+link your admin account first. `email_verified` is ignored.
 
 For kanidm, I used the setup:
 

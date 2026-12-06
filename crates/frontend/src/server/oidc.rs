@@ -490,6 +490,10 @@ async fn callback_handler(
             );
             failure_redirect()
         }
+        Err(bb_core::Error::RepositoryError(bb_core::RepositoryError::Constraint(_))) => {
+            tracing::warn!(%iss, %sub, "OIDC callback: SSO identity is already linked to another BookBoss account");
+            failure_redirect()
+        }
         Err(e) => {
             tracing::error!(error = %e, "OIDC callback: user lookup failed");
             failure_redirect()
