@@ -19,6 +19,9 @@ pub(crate) struct UserAdminRow {
     pub full_name: String,
     pub email: String,
     pub capabilities: Vec<String>,
+    /// Issuer of the linked SSO identity, if any. The subject is never sent to
+    /// the client.
+    pub sso_issuer: Option<String>,
 }
 
 impl UserAdminRow {
@@ -328,6 +331,7 @@ pub(crate) async fn list_users_admin() -> Result<Vec<UserAdminRow>, ServerFnErro
                 full_name: u.full_name,
                 email: u.email_address.as_str().to_string(),
                 capabilities: caps,
+                sso_issuer: u.oidc_identity.map(|i| i.issuer),
             }
         })
         .collect())
@@ -459,6 +463,40 @@ pub(crate) async fn admin_update_user(
     }
 
     core_services.user_service.update_user(user).await.map_err(to_server_err)?;
+
+    Ok(())
+}
+
+#[post(
+    "/api/v1/admin/users/clear-sso",
+    auth_session: axum::Extension<AuthSession>,
+    core_services: axum::Extension<Arc<CoreServices>>
+)]
+pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnError> {
+    use bb_core::user::UserToken;
+
+    let actor = authenticated_user(&auth_session)?;
+
+    if !actor.permissions.contains("SuperAdmin") && !actor.permissions.contains("Admin") {
+        return Err(ServerFnError::new("Insufficient permissions"));
+    }
+
+    let user_token: UserToken = token.parse().map_err(|_| ServerFnError::new("Invalid user token"))?;
+
+    let user = core_services
+        .user_service
+        .find_by_token(user_token)
+        .await
+        .map_err(to_server_err)?
+        .ok_or_else(|| ServerFnError::new("User not found"))?;
+
+    if user.capabilities.contains(&Capability::SuperAdmin) && !actor.permissions.contains("SuperAdmin") {
+        return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
+    }
+
+    core_services.user_service.clear_oidc_identity(user.id).await.map_err(to_server_err)?;
+
+    tracing::info!(actor = %actor.username, target = %user.username, "Cleared SSO link");
 
     Ok(())
 }
@@ -798,6 +836,9 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
     let mut error_msg: Signal<Option<String>> = use_signal(|| None);
     let mut saving = use_signal(|| false);
     let mut generating = use_signal(|| false);
+    let mut confirm_clear_sso = use_signal(|| false);
+    let sso_issuer: Option<String> = editing.as_ref().and_then(|r| r.sso_issuer.clone());
+    let edit_token_for_sso = editing.as_ref().map(|r| r.token.clone());
 
     // Library assignment state
     // checked_library_tokens: set of library tokens the admin has checked
@@ -936,6 +977,62 @@ fn UserModal(editing: Option<UserAdminRow>, is_self: bool, is_super_admin: bool,
                             value: email,
                             oninput: move |e| email.set(e.value()),
                             disabled: saving,
+                        }
+                    }
+
+                    // SSO link (edit mode only)
+                    if is_edit {
+                        div { class: "mb-4",
+                            label { class: "block text-sm font-medium text-gray-700 mb-1 dark:text-slate-300", "SSO" }
+                            if let Some(issuer) = sso_issuer.clone() {
+                                p { class: "text-sm text-gray-700 dark:text-slate-300", "● Linked · {issuer}" }
+                                if confirm_clear_sso() {
+                                    div { class: "mt-2 p-3 bg-red-50 border border-red-200 rounded-lg dark:bg-red-900/30 dark:border-red-800",
+                                        p { class: "text-sm text-red-700 mb-2 dark:text-red-400",
+                                            "Their next SSO login will link whichever identity signs in with {email()}."
+                                        }
+                                        div { class: "flex gap-2",
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
+                                                disabled: saving,
+                                                onclick: move |_| {
+                                                    let Some(tok) = edit_token_for_sso.clone() else { return; };
+                                                    error_msg.set(None);
+                                                    saving.set(true);
+                                                    spawn(async move {
+                                                        match admin_clear_user_sso(tok).await {
+                                                            Ok(()) => on_saved.call(()),
+                                                            Err(e) => {
+                                                                error_msg.set(Some(e.to_string()));
+                                                                saving.set(false);
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                                "Confirm clear"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-sm font-medium text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 dark:text-slate-300 dark:border-slate-600 dark:hover:bg-slate-700",
+                                                disabled: saving,
+                                                onclick: move |_| confirm_clear_sso.set(false),
+                                                "Cancel"
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    button {
+                                        r#type: "button",
+                                        class: "mt-2 px-3 py-1.5 text-sm font-medium text-red-600 border border-red-300 rounded-lg hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:border-red-700 dark:hover:bg-red-900/30",
+                                        disabled: saving,
+                                        onclick: move |_| confirm_clear_sso.set(true),
+                                        "Clear SSO link"
+                                    }
+                                }
+                            } else {
+                                p { class: "text-sm text-gray-500 dark:text-slate-400", "○ Not linked" }
+                            }
                         }
                     }
 
