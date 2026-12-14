@@ -4,14 +4,14 @@
 "cargo:cargo-deny" = "0.22.3"
 "cargo:cargo-insta" = "1.49.0"
 "cargo:cargo-nextest" = "0.9.152"
-"cargo:dioxus-cli" = "0.7.11"
+"cargo:dioxus-cli" = "0.7.12"
 "cargo:mdbook" = "0.5.4"
 "cargo:sea-orm-cli" = "2.0.4"
 "colima" = "0.10.3"
 "git-cliff" = "2.14.2"
 "npm:tailwindcss" = "4.3.5"
 "prettier" = "3.10.2"
-"protobuf" = "36.2"
+"protobuf" = "37.0"
 "tailwindcss" = "4.2.1"
 
 [tool_alias]
