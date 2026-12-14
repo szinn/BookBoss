@@ -95,7 +95,7 @@ openidconnect = { version = "4.1.0", default-features = false, features = [
 config = "0.15.27"
 
 # Utility
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 derive_builder = "0.20.2"
 rust_decimal = { version = "1.43.0", features = ["serde-str"] }
 time = "0.3.55"
