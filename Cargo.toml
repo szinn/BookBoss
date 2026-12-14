@@ -23,7 +23,7 @@ bb-utils = { path = "crates/utils" }
 
 # Test support
 mockall = "0.15.0"
-testcontainers = "0.27.3"
+testcontainers = "0.29.2"
 testcontainers-modules = { version = "0.15.0", features = [
     "postgres",
     "mariadb",
