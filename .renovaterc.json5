@@ -92,6 +92,15 @@
         commitMessageTopic: "{{{groupName}}} group"
       },
       matchPackageNames: ["axum_session", "axum_session_auth"]
+    },
+    {
+      description: "Testcontainers Group",
+      matchDatasources: ["crate"],
+      groupName: "Testcontainers",
+      group: {
+        commitMessageTopic: "{{{groupName}}} group"
+      },
+      matchPackageNames: ["testcontainers", "testcontainers-modules"]
     }
   ]
 }
