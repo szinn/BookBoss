@@ -27,6 +27,7 @@ Any OPDS 1.x compatible reader should work, including:
 - Moon+ Reader
 - Aldiko
 - FBReader
+- Lector
 - Calibre
 
 ## Available Feeds
