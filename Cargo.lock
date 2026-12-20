@@ -767,9 +767,9 @@ dependencies = [
 
 [[package]]
 name = "axum_session_auth"
-version = "0.23.0"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21a3795312d14bebb7c2c7ae0a4466e36d1ffec5c6c5cfb1ae41117376fc4f76"
+checksum = "99e009204c7989c0973eac0183ae31bec2e600254932fd22ae133c0a7fd822a9"
 dependencies = [
  "anyhow",
  "async-recursion",
