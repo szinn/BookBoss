@@ -104,9 +104,9 @@ tempfile = "3.27.0"
 
 # Logging
 log = "0.4.35"
-tracing = { version = "0.1.44", features = ["log"] }
+tracing = { version = "0.1.45", features = ["log"] }
 tracing-log = "0.2.0"
-tracing-subscriber = { version = "0.3.23", features = [
+tracing-subscriber = { version = "0.3.24", features = [
     "std",
     "fmt",
     "registry",
