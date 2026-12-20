@@ -41,7 +41,7 @@ argon2 = "0.6.0"
 base64 = "0.23.1"
 md-5 = "0.11.0"
 rand = "0.10.5"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 
 # Identifiers
 alderkit-token = "0.1.3"
