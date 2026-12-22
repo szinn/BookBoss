@@ -17,7 +17,10 @@ pub trait UserService: Send + Sync {
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error>;
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error>;
-    async fn clear_oidc_identity(&self, id: UserId) -> Result<(), Error>;
+    /// Unlinks the user's SSO identity and deletes their sessions in one
+    /// transaction, returning the deleted session IDs. Callers must also evict
+    /// those IDs from any in-memory session store.
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error>;
 }
 
 pub(crate) struct UserServiceImpl {
@@ -79,8 +82,11 @@ impl UserService for UserServiceImpl {
         with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_id(tx, token.id()).await)
     }
 
-    async fn clear_oidc_identity(&self, id: UserId) -> Result<(), Error> {
-        with_transaction!(self, user_repository, |tx| user_repository.clear_oidc_identity(tx, id).await)
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error> {
+        with_transaction!(self, user_repository, session_repository, |tx| {
+            user_repository.clear_oidc_identity(tx, id).await?;
+            session_repository.delete_by_user_id(tx, id).await
+        })
     }
 
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error> {
@@ -96,6 +102,7 @@ mod tests {
     use super::{UserService, UserServiceImpl};
     use crate::{
         Error, RepositoryError,
+        auth::repository::MockSessionRepository,
         library::repository::MockLibraryRepository,
         shelf::repository::shelf::MockShelfRepository,
         user::{NewUser, User, UserToken, repository::user::MockUserRepository},
@@ -431,26 +438,62 @@ mod tests {
 
     // ─── clear_oidc_identity ─────────────────────────────────────────────────
 
+    fn create_service_for_clear(user_repo: MockUserRepository, session_repo: MockSessionRepository) -> UserServiceImpl {
+        let repository_service = Arc::new(
+            crate::repository::testing::default_repository_service_builder()
+                .user_repository(Arc::new(user_repo))
+                .session_repository(Arc::new(session_repo))
+                .build()
+                .expect("all fields provided"),
+        );
+        UserServiceImpl::new(repository_service)
+    }
+
     #[tokio::test]
-    async fn test_clear_oidc_identity_success() {
+    async fn test_clear_oidc_identity_returns_deleted_session_ids() {
         let mut user_repo = MockUserRepository::new();
         user_repo
             .expect_clear_oidc_identity()
             .withf(|_, id| *id == 7)
             .times(1)
             .returning(|_, _| Box::pin(async { Ok(()) }));
-        let svc = create_service(user_repo);
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let svc = create_service_for_clear(user_repo, session_repo);
 
-        svc.clear_oidc_identity(7).await.unwrap();
+        let deleted = svc.clear_oidc_identity(7).await.unwrap();
+
+        assert_eq!(deleted, ["sess-1", "sess-2"]);
     }
 
     #[tokio::test]
-    async fn test_clear_oidc_identity_propagates_error() {
+    async fn test_clear_oidc_identity_propagates_session_delete_error() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_clear_oidc_identity().returning(|_, _| Box::pin(async { Ok(()) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
+        let svc = create_service_for_clear(user_repo, session_repo);
+
+        let result = svc.clear_oidc_identity(7).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_clear_oidc_identity_unlink_error_keeps_sessions() {
         let mut user_repo = MockUserRepository::new();
         user_repo
             .expect_clear_oidc_identity()
             .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::NotFound)) }));
-        let svc = create_service(user_repo);
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let svc = create_service_for_clear(user_repo, session_repo);
 
         let result = svc.clear_oidc_identity(7).await;
 

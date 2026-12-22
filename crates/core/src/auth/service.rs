@@ -5,7 +5,7 @@ use crate::{
     auth::{NewSession, OidcLoginOutcome, Session},
     repository::RepositoryService,
     types::EmailAddress,
-    user::{OidcIdentity, User},
+    user::{OidcIdentity, User, UserId},
     with_read_only_transaction, with_transaction,
 };
 
@@ -19,6 +19,9 @@ pub trait AuthService: Send + Sync {
     async fn delete_by_id(&self, id: &str) -> Result<(), Error>;
     async fn exists(&self, id: &str) -> Result<bool, Error>;
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error>;
+    /// Deletes all of a user's sessions, returning their IDs. Callers must
+    /// also evict those IDs from any in-memory session store.
+    async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error>;
     async fn delete_all(&self) -> Result<(), Error>;
     async fn get_ids(&self) -> Result<Vec<String>, Error>;
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error>;
@@ -66,6 +69,10 @@ impl AuthService for AuthServiceImpl {
 
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error> {
         with_transaction!(self, session_repository, |tx| session_repository.delete_by_expiry(tx).await)
+    }
+
+    async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
+        with_transaction!(self, session_repository, |tx| session_repository.delete_by_user_id(tx, user_id).await)
     }
 
     async fn delete_all(&self) -> Result<(), Error> {
@@ -342,6 +349,36 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
+    }
+
+    // ─── delete_by_user_id ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_returns_deleted_ids() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned()]) }));
+        let svc = create_service(session_repo);
+
+        let deleted = svc.delete_by_user_id(7).await.unwrap();
+
+        assert_eq!(deleted, ["sess-1"]);
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_propagates_error() {
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
+        let svc = create_service(session_repo);
+
+        let result = svc.delete_by_user_id(7).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
     }
 
     // ─── delete_all ──────────────────────────────────────────────────────────
