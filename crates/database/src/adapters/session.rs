@@ -2,6 +2,7 @@ use bb_core::{
     Error, RepositoryError,
     auth::{NewSession, Session, SessionRepository},
     repository::Transaction,
+    user::UserId,
 };
 use chrono::Utc;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, ModelTrait, PaginatorTrait, QueryFilter, QuerySelect, sea_query::OnConflict};
@@ -49,10 +50,11 @@ impl SessionRepository for SessionRepositoryAdapter {
             session: Set(session.session),
             expires_at: Set(session.expires_at.into()),
             created_at: Set(Utc::now().into()),
+            user_id: Set(session.user_id.map(|id| id as i64)),
         };
 
         let on_conflict = OnConflict::column(sessions::Column::Id)
-            .update_columns([sessions::Column::Session, sessions::Column::ExpiresAt])
+            .update_columns([sessions::Column::Session, sessions::Column::ExpiresAt, sessions::Column::UserId])
             .to_owned();
 
         prelude::Sessions::insert(model)
@@ -130,6 +132,32 @@ impl SessionRepository for SessionRepositoryAdapter {
         Ok(ids)
     }
 
+    async fn delete_by_user_id(&self, transaction: &dyn Transaction, user_id: UserId) -> Result<Vec<String>, Error> {
+        let transaction = TransactionImpl::get_db_transaction(transaction)?;
+
+        let ids: Vec<String> = prelude::Sessions::find()
+            .select_only()
+            .column(sessions::Column::Id)
+            .filter(sessions::Column::UserId.eq(user_id as i64))
+            .into_tuple()
+            .all(transaction)
+            .await
+            .map_err(handle_dberr)?;
+
+        // Delete exactly the IDs being returned: a session stored since the
+        // select survives for a later pass, instead of vanishing without the
+        // caller ever learning its ID.
+        if !ids.is_empty() {
+            prelude::Sessions::delete_many()
+                .filter(sessions::Column::Id.is_in(ids.clone()))
+                .exec(transaction)
+                .await
+                .map_err(handle_dberr)?;
+        }
+
+        Ok(ids)
+    }
+
     async fn delete_all(&self, transaction: &dyn Transaction) -> Result<(), Error> {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
@@ -157,7 +185,11 @@ impl SessionRepository for SessionRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
-    use bb_core::{auth::NewSession, repository::RepositoryService};
+    use bb_core::{
+        auth::NewSession,
+        repository::{RepositoryService, Transaction},
+        user::UserId,
+    };
     use chrono::{Duration, Utc};
     use sea_orm::{ActiveModelTrait, Database, EntityTrait, IntoActiveModel};
 
@@ -588,5 +620,62 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
+    }
+
+    // ===================
+    // Tests: user_id
+    // ===================
+    fn session_for(id: &str, user_id: Option<UserId>) -> NewSession {
+        NewSession::new(id, "data", Utc::now() + Duration::hours(1)).unwrap().with_user_id(user_id)
+    }
+
+    async fn stored_user_id(tx: &dyn Transaction, id: &str) -> Option<i64> {
+        crate::entities::prelude::Sessions::find_by_id(id)
+            .one(TransactionImpl::get_db_transaction(tx).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .user_id
+    }
+
+    #[tokio::test]
+    async fn test_store_adds_user_to_anonymous_session() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        svc.session_repository().store(&*tx, session_for("sess-1", None)).await.unwrap();
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, None);
+
+        svc.session_repository().store(&*tx, session_for("sess-1", Some(7))).await.unwrap();
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn test_store_clears_user_when_session_becomes_anonymous() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        svc.session_repository().store(&*tx, session_for("sess-1", Some(7))).await.unwrap();
+        svc.session_repository().store(&*tx, session_for("sess-1", None)).await.unwrap();
+
+        assert_eq!(stored_user_id(&*tx, "sess-1").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_user_id_spares_other_and_anonymous_sessions() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        for (id, user_id) in [("mine-1", Some(7)), ("mine-2", Some(7)), ("theirs", Some(8)), ("anon", None)] {
+            svc.session_repository().store(&*tx, session_for(id, user_id)).await.unwrap();
+        }
+
+        let mut deleted = svc.session_repository().delete_by_user_id(&*tx, 7).await.unwrap();
+        deleted.sort();
+        assert_eq!(deleted, vec!["mine-1", "mine-2"]);
+
+        let mut remaining = svc.session_repository().get_ids(&*tx).await.unwrap();
+        remaining.sort();
+        assert_eq!(remaining, vec!["anon", "theirs"]);
     }
 }

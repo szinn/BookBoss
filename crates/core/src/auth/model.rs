@@ -1,7 +1,10 @@
 use chrono::{DateTime, Utc};
 use derive_builder::Builder;
 
-use crate::{Error, user::User};
+use crate::{
+    Error,
+    user::{User, UserId},
+};
 
 #[derive(Debug, Clone, Builder)]
 pub struct Session {
@@ -17,6 +20,8 @@ pub struct NewSession {
     pub id: String,
     pub session: String,
     pub expires_at: DateTime<Utc>,
+    /// The logged-in user who owns the session; `None` while anonymous.
+    pub user_id: Option<UserId>,
 }
 
 impl NewSession {
@@ -25,7 +30,14 @@ impl NewSession {
             id: id.into(),
             session: session.into(),
             expires_at,
+            user_id: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_user_id(mut self, user_id: Option<UserId>) -> Self {
+        self.user_id = user_id;
+        self
     }
 }
 

@@ -10,6 +10,7 @@ pub struct Model {
     pub session: String,
     pub expires_at: DateTimeWithTimeZone,
     pub created_at: DateTimeWithTimeZone,
+    pub user_id: Option<i64>,
 }
 
 #[async_trait::async_trait]
