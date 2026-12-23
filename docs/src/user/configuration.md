@@ -71,6 +71,32 @@ Providers are queried in parallel. The best match is selected by title+author si
 | `BOOKBOSS__API__GRPC_LISTEN_IP`   | IP address the gRPC server listens on | `0.0.0.0` |
 | `BOOKBOSS__API__GRPC_LISTEN_PORT` | Port the gRPC server listens on       | `8081`    |
 
+## Client commands
+
+Besides `server`, the `bookboss` binary has commands that don't need the server settings above.
+`hardcover` needs only `BOOKBOSS__METADATA__HARDCOVER_API_TOKEN`; `grpc`, `dump-book` and
+`open-library` need no settings.
+
+`grpc status` asks a running server for its status over gRPC:
+
+```sh
+# A server on this machine (localhost, port 8081)
+bookboss grpc status
+
+# A remote server, using TLS
+bookboss grpc -H https://books.example.com -p 443 status
+```
+
+- `-H`/`--host` defaults to `localhost`. A host without a scheme means `http://`. Start it with
+  `https://` to use TLS; the certificate must be trusted by your system. TLS is never inferred from
+  the port.
+- `-p`/`--port` defaults to `8081`.
+- The BookBoss gRPC server itself doesn't serve TLS, so `https://` needs a proxy in front of it that
+  does.
+- A connection reset or HTTP/2 error on a TLS port usually means `https://` is missing from the host.
+- The command gives up if connecting takes more than 3 seconds, or the whole call more than 10
+  seconds.
+
 ## Database Admin (just commands)
 
 These variables are used by `just create-database` and `just database`, not by BookBoss itself:

@@ -48,7 +48,12 @@ pub enum Commands {
     },
     #[command(about = "Interact with a running BookBoss server via gRPC", display_order = 50)]
     Grpc {
-        #[arg(short = 'H', long, default_value = "localhost", help = "Host to connect to")]
+        #[arg(
+            short = 'H',
+            long,
+            default_value = "localhost",
+            help = "Server host; prefix with https:// for TLS (default scheme: http://)"
+        )]
         host: String,
         #[arg(short = 'p', long, default_value_t = 8081, help = "gRPC port")]
         port: u16,
