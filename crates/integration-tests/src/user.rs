@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use bb_core::{
     CoreServices, Error, RepositoryError,
     auth::{ForcedPasswordChange, NewSession, Session, SessionRepository},
+    library::Library,
     repository::{RepositoryService, RepositoryServiceBuilder, Transaction, read_only_transaction, transaction},
-    shelf::{NewShelf, ShelfType},
+    shelf::{NewShelf, Shelf, ShelfToken, ShelfType},
     user::{OidcIdentity, User, UserId},
 };
 use chrono::{Duration, Utc};
@@ -22,32 +23,7 @@ async fn delete_user_removes_personal_library_and_owned_shelves() {
     let ctx = setup().await;
     let user = fixtures::insert_user(&ctx.repos, "user_with_library").await;
 
-    // Create the user's personal library.
-    let lib = fixtures::insert_library(&ctx.services, user.id, "Alice's Library").await;
-
-    // Insert a shelf directly into the personal library (bypassing
-    // create_manual_shelf which always places shelves in All Books).
-    let shelf_repo = ctx.repos.shelf_repository().clone();
-    let shelf = transaction(&**ctx.repos.repository(), |tx| {
-        let shelf_repo = shelf_repo.clone();
-        Box::pin(async move {
-            shelf_repo
-                .add_shelf(
-                    tx,
-                    NewShelf {
-                        owner_id: user.id,
-                        library_id: lib.id,
-                        name: "My Shelf".to_string(),
-                        shelf_type: ShelfType::Manual,
-                        device_id: None,
-                        filter_criteria: None,
-                    },
-                )
-                .await
-        })
-    })
-    .await
-    .unwrap();
+    let (lib, shelf) = insert_library_with_shelf(&ctx, user.id).await;
 
     // Delete the user — service layer must delete shelves and the library
     // before removing the user row.
@@ -58,15 +34,47 @@ async fn delete_user_removes_personal_library_and_owned_shelves() {
     assert!(found_lib.is_none(), "personal library should be deleted with the user");
 
     // The shelf should also be gone — it belongs to the deleted user.
-    let shelf_repo = ctx.repos.shelf_repository().clone();
-    let found_shelf = read_only_transaction(&**ctx.repos.repository(), |tx| {
-        let shelf_repo = shelf_repo.clone();
-        Box::pin(async move { shelf_repo.find_by_token(tx, shelf.token).await })
-    })
-    .await
-    .unwrap();
+    let found_shelf = find_shelf(&ctx, shelf.token).await;
 
     assert!(found_shelf.is_none(), "shelf should be deleted with the user");
+}
+
+/// Deleting a user signs them out everywhere, and nobody else.
+#[tokio::test]
+async fn delete_user_deletes_only_the_targets_sessions() {
+    let ctx = setup().await;
+    let alice = fixtures::insert_user(&ctx.repos, "gone_alice").await;
+    let bob = fixtures::insert_user(&ctx.repos, "gone_bob").await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    store_session(&ctx, "alice-2", Some(alice.id)).await;
+    store_session(&ctx, "bob-1", Some(bob.id)).await;
+    store_session(&ctx, "anonymous", None).await;
+
+    let mut ended = ctx.services.user_service.delete_user(alice.id).await.unwrap();
+    ended.sort();
+
+    assert_eq!(ended, ["alice-1", "alice-2"]);
+    assert_eq!(remaining_sessions(&ctx).await, ["anonymous", "bob-1"]);
+    assert!(ctx.services.user_service.find_by_id(alice.id).await.unwrap().is_none());
+}
+
+/// If the sessions cannot be deleted, the whole deletion is rolled back.
+#[tokio::test]
+async fn delete_user_rolls_back_when_session_delete_fails() {
+    let ctx = setup().await;
+    let alice = fixtures::insert_user(&ctx.repos, "kept_alice").await;
+    let (lib, shelf) = insert_library_with_shelf(&ctx, alice.id).await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    let services = services_with_failing_session_delete(&ctx.repos);
+
+    let result = services.user_service.delete_user(alice.id).await;
+
+    assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    assert!(ctx.services.user_service.find_by_id(alice.id).await.unwrap().is_some(), "user should be kept");
+    let found_lib = ctx.services.library_service.find_library_by_token(lib.token).await.unwrap();
+    assert!(found_lib.is_some(), "library should be kept");
+    assert!(find_shelf(&ctx, shelf.token).await.is_some(), "shelf should be kept");
+    assert!(ctx.services.auth_service.exists("alice-1").await.unwrap());
 }
 
 /// OIDC identity link lifecycle works on every backend: link, find, relink
@@ -302,11 +310,88 @@ async fn update_user_conflicts_with_a_concurrent_uncommitted_update() {
     assert!(saved.change_password_on_login);
 }
 
+/// A delete that reads the user before another, still uncommitted, save must
+/// wait for it and then conflict.
+///
+/// Not run on SQLite, which serialises the two transactions: the delete reads
+/// the user only after the save has committed.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mariadb"))]
+#[tokio::test]
+async fn delete_user_conflicts_with_a_concurrent_uncommitted_update() {
+    let ctx = setup().await;
+    let mut saved = fixtures::insert_user(&ctx.repos, "race_bob").await;
+    saved.password_hash = User::encrypt_password("reset-password-1!").unwrap();
+    let user_id = saved.id;
+
+    let tx = ctx.repos.repository().begin().await.unwrap();
+    ctx.repos.user_repository().update_user(&*tx, saved).await.unwrap();
+
+    let services = ctx.services.clone();
+    let mut waiting = tokio::spawn(async move { services.user_service.delete_user(user_id).await });
+    assert!(
+        timeout(StdDuration::from_millis(500), &mut waiting).await.is_err(),
+        "the delete should wait for the save"
+    );
+    tx.commit().await.unwrap();
+    let result = timeout(StdDuration::from_secs(10), waiting)
+        .await
+        .expect("the delete should finish once the save commits")
+        .unwrap();
+
+    assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))), "got {result:?}");
+    assert!(
+        ctx.services.user_service.find_by_id(user_id).await.unwrap().is_some(),
+        "the user should survive"
+    );
+}
+
 /// A user with password `password123!` who must change it at next login.
 async fn force_password_change(ctx: &TestContext, username: &str) -> User {
     let mut user = fixtures::insert_user(&ctx.repos, username).await;
     user.change_password_on_login = true;
     ctx.services.user_service.update_user(user).await.unwrap()
+}
+
+/// A personal library for the user, holding one shelf of theirs.
+async fn insert_library_with_shelf(ctx: &TestContext, user_id: UserId) -> (Library, Shelf) {
+    let lib = fixtures::insert_library(&ctx.services, user_id, "Alice's Library").await;
+    let library_id = lib.id;
+
+    // Insert the shelf directly into the personal library (bypassing
+    // create_manual_shelf which always places shelves in All Books).
+    let shelf_repo = ctx.repos.shelf_repository().clone();
+    let shelf = transaction(&**ctx.repos.repository(), |tx| {
+        let shelf_repo = shelf_repo.clone();
+        Box::pin(async move {
+            shelf_repo
+                .add_shelf(
+                    tx,
+                    NewShelf {
+                        owner_id: user_id,
+                        library_id,
+                        name: "My Shelf".to_string(),
+                        shelf_type: ShelfType::Manual,
+                        device_id: None,
+                        filter_criteria: None,
+                    },
+                )
+                .await
+        })
+    })
+    .await
+    .unwrap();
+
+    (lib, shelf)
+}
+
+async fn find_shelf(ctx: &TestContext, token: ShelfToken) -> Option<Shelf> {
+    let shelf_repo = ctx.repos.shelf_repository().clone();
+    read_only_transaction(&**ctx.repos.repository(), |tx| {
+        let shelf_repo = shelf_repo.clone();
+        Box::pin(async move { shelf_repo.find_by_token(tx, token).await })
+    })
+    .await
+    .unwrap()
 }
 
 async fn remaining_sessions(ctx: &TestContext) -> Vec<String> {

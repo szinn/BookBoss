@@ -132,7 +132,13 @@ impl UserRepository for UserRepositoryAdapter {
         }
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
-        let existing = prelude::Users::find_by_id(user.id as i64).one(transaction).await.map_err(handle_dberr)?;
+        // Lock the row so the version check and the delete are atomic, as in
+        // `update_user`.
+        let existing = prelude::Users::find_by_id(user.id as i64)
+            .lock_exclusive()
+            .one(transaction)
+            .await
+            .map_err(handle_dberr)?;
 
         let Some(existing) = existing else {
             return Err(Error::RepositoryError(RepositoryError::NotFound));

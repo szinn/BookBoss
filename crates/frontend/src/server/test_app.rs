@@ -224,7 +224,7 @@ impl UserService for FailingUserLookup {
         self.inner.list_users(start_id, page_size).await
     }
 
-    async fn delete_user(&self, id: UserId) -> Result<User, Error> {
+    async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error> {
         self.inner.delete_user(id).await
     }
 

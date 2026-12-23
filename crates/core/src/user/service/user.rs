@@ -17,7 +17,10 @@ pub trait UserService: Send + Sync {
     /// in-memory session store.
     async fn update_user_and_end_sessions(&self, user: User) -> Result<Vec<String>, Error>;
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error>;
-    async fn delete_user(&self, id: UserId) -> Result<User, Error>;
+    /// Deletes the user, with their shelves, personal library and sessions, in
+    /// one transaction, returning the deleted session IDs. Callers must also
+    /// evict those IDs from any in-memory session store.
+    async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error>;
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
     async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error>;
     async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error>;
@@ -58,8 +61,8 @@ impl UserService for UserServiceImpl {
         with_read_only_transaction!(self, user_repository, |tx| user_repository.list_users(tx, start_id, page_size).await)
     }
 
-    async fn delete_user(&self, id: UserId) -> Result<User, Error> {
-        with_transaction!(self, user_repository, library_repository, shelf_repository, |tx| {
+    async fn delete_user(&self, id: UserId) -> Result<Vec<String>, Error> {
+        with_transaction!(self, user_repository, library_repository, shelf_repository, session_repository, |tx| {
             let user = user_repository
                 .find_by_id(tx, id)
                 .await?
@@ -81,7 +84,11 @@ impl UserService for UserServiceImpl {
                 library_repository.delete_library(tx, lib.id).await?;
             }
 
-            user_repository.delete_user(tx, user).await
+            user_repository.delete_user(tx, user).await?;
+
+            // Sessions go after the user row: saving a user locks that row and
+            // then deletes sessions, so the reverse order here could deadlock.
+            session_repository.delete_by_user_id(tx, id).await
         })
     }
 
@@ -131,9 +138,15 @@ mod tests {
         UserServiceImpl::new(repository_service)
     }
 
-    fn create_service_for_delete(user_repo: MockUserRepository, shelf_repo: MockShelfRepository, lib_repo: MockLibraryRepository) -> UserServiceImpl {
+    fn create_service_for_delete(
+        user_repo: MockUserRepository,
+        shelf_repo: MockShelfRepository,
+        lib_repo: MockLibraryRepository,
+        session_repo: MockSessionRepository,
+    ) -> UserServiceImpl {
         let repository_service = Arc::new(
             crate::repository::testing::default_repository_service_builder()
+                .session_repository(Arc::new(session_repo))
                 .user_repository(Arc::new(user_repo))
                 .shelf_repository(Arc::new(shelf_repo))
                 .library_repository(Arc::new(lib_repo))
@@ -251,7 +264,7 @@ mod tests {
     // ─── delete_user ─────────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_delete_user_success() {
+    async fn test_delete_user_returns_deleted_session_ids() {
         let user = User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
         let deleted = user.clone();
         let mut user_repo = MockUserRepository::new();
@@ -268,12 +281,17 @@ mod tests {
         // No personal library for this user.
         let mut lib_repo = MockLibraryRepository::new();
         lib_repo.expect_find_by_owner().returning(|_, _| Box::pin(async { Ok(None) }));
-        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo);
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 1)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo, session_repo);
 
-        let result = svc.delete_user(1).await;
+        let deleted = svc.delete_user(1).await.unwrap();
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().id, 1);
+        assert_eq!(deleted, ["sess-1", "sess-2"]);
     }
 
     #[tokio::test]
@@ -317,7 +335,10 @@ mod tests {
             .returning(|_, _, _| Box::pin(async { Ok(()) }));
         lib_repo.expect_delete_library().returning(|_, _| Box::pin(async { Ok(()) }));
 
-        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo);
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().returning(|_, _| Box::pin(async { Ok(vec![]) }));
+
+        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo, session_repo);
 
         let result = svc.delete_user(1).await;
 
@@ -334,6 +355,50 @@ mod tests {
         let result = svc.delete_user(999).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+    }
+
+    /// Repositories for deleting user 1, who has no personal library.
+    fn delete_repos() -> (MockUserRepository, MockShelfRepository, MockLibraryRepository) {
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_find_by_id().returning(|_, _| {
+            let user = User::fake(1, "alice", "hash", "alice@example.com", HashSet::new());
+            Box::pin(async move { Ok(Some(user)) })
+        });
+        let mut shelf_repo = MockShelfRepository::new();
+        shelf_repo.expect_delete_shelves_for_user().returning(|_, _| Box::pin(async { Ok(()) }));
+        let mut lib_repo = MockLibraryRepository::new();
+        lib_repo.expect_find_by_owner().returning(|_, _| Box::pin(async { Ok(None) }));
+        (user_repo, shelf_repo, lib_repo)
+    }
+
+    #[tokio::test]
+    async fn test_delete_user_propagates_session_delete_error() {
+        let (mut user_repo, shelf_repo, lib_repo) = delete_repos();
+        user_repo.expect_delete_user().returning(|_, user| Box::pin(async move { Ok(user) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
+        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo, session_repo);
+
+        let result = svc.delete_user(1).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_delete_user_delete_error_keeps_sessions() {
+        let (mut user_repo, shelf_repo, lib_repo) = delete_repos();
+        user_repo
+            .expect_delete_user()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Conflict)) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let svc = create_service_for_delete(user_repo, shelf_repo, lib_repo, session_repo);
+
+        let result = svc.delete_user(1).await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))));
     }
 
     // ─── find_by_id ──────────────────────────────────────────────────────────
