@@ -110,8 +110,8 @@ the login page.
 - Confirm the IdP is releasing the `email` claim in the ID token (some IdPs require this to be
   explicitly mapped to the client).
 - If the logs say the account is linked to a different SSO identity, an admin can clear the
-  link in **Settings → Users →** edit the user **→ Clear SSO link**. The next SSO login relinks
-  the account.
+  link in **Settings → Users →** edit the user **→ Clear link**. This signs the user out
+  everywhere, and their next SSO login relinks the account.
 
 **Discovery or token exchange errors**
 

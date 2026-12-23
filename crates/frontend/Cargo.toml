@@ -42,6 +42,10 @@ md-5 = { workspace = true, optional = true }
 openidconnect = { workspace = true, optional = true }
 
 [dev-dependencies]
+bb-core = { workspace = true, features = ["test-support"] }
+bb-database.workspace = true
+sea-orm.workspace = true
+tower = { workspace = true, features = ["util"] }
 
 [features]
 web = ["dioxus/web"]

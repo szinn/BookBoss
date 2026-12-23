@@ -24,6 +24,20 @@ impl Debug for BackendSessionPool {
     }
 }
 
+/// Key under which `axum_session_auth` keeps the logged-in user's ID. Must be
+/// set on the `AuthConfig`, so that `session_user_id` finds it.
+pub(crate) const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
+
+/// Reads the logged-in user's ID from serialized session data. Returns `None`
+/// for anonymous sessions and for data that cannot be read.
+fn session_user_id(session: &str) -> Option<UserId> {
+    let session: serde_json::Value = serde_json::from_str(session).ok()?;
+    // Each value in `data` is itself a JSON-encoded string.
+    let user_id: UserId = serde_json::from_str(session["data"][SESSION_USER_ID_KEY].as_str()?).ok()?;
+    // The default ID stands for the anonymous user.
+    (user_id != UserId::default()).then_some(user_id)
+}
+
 pub(crate) type AuthSession = axum_session_auth::AuthSession<AuthUser, UserId, BackendSessionPool, BackendSessionPool>;
 
 #[async_trait::async_trait]
@@ -42,7 +56,9 @@ impl DatabasePool for BackendSessionPool {
 
     async fn store(&self, id: &str, session: &str, expires: i64, _table_name: &str) -> Result<(), DatabaseError> {
         let expires_at = DateTime::from_timestamp(expires, 0).ok_or_else(|| DatabaseError::GenericInsertError(format!("invalid timestamp: {expires}")))?;
-        let new_session = NewSession::new(id, session, expires_at).map_err(|e| DatabaseError::GenericInsertError(e.to_string()))?;
+        let new_session = NewSession::new(id, session, expires_at)
+            .map_err(|e| DatabaseError::GenericInsertError(e.to_string()))?
+            .with_user_id(session_user_id(session));
         self.core_services
             .auth_service
             .store(new_session)
@@ -112,5 +128,34 @@ impl HasPermission<BackendSessionPool> for AuthUser {
         self.permissions.contains(Capability::SuperAdmin.as_str())
             || self.permissions.contains(perm)
             || (perm != Capability::SuperAdmin.as_str() && self.permissions.contains(Capability::Admin.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_user_id;
+
+    #[test]
+    fn session_user_id_reads_signed_in_user() {
+        assert_eq!(
+            session_user_id(r#"{"data":{"other":"\"x\"","user_auth_session_id":"42"},"longterm":false}"#),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn session_user_id_is_none_when_anonymous() {
+        assert_eq!(session_user_id(r#"{"data":{},"longterm":false}"#), None);
+        // ID 0 is how `AuthConfig` and `AuthUser` represent the anonymous user.
+        assert_eq!(session_user_id(r#"{"data":{"user_auth_session_id":"0"},"longterm":false}"#), None);
+    }
+
+    #[test]
+    fn session_user_id_is_none_when_unreadable() {
+        assert_eq!(session_user_id(""), None);
+        assert_eq!(session_user_id("not json"), None);
+        assert_eq!(session_user_id(r#"{"longterm":false}"#), None);
+        assert_eq!(session_user_id(r#"{"data":{"user_auth_session_id":"\"alice\""}}"#), None);
+        assert_eq!(session_user_id(r#"{"data":{"user_auth_session_id":""}}"#), None);
     }
 }

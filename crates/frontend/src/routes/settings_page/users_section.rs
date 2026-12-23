@@ -4,9 +4,11 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::AuthSession,
+    crate::server::{AuthSession, end_user_sessions},
     std::sync::Arc,
 };
+
+use crate::{Route, components::ACTIVE_LIBRARY};
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -467,12 +469,14 @@ pub(crate) async fn admin_update_user(
     Ok(())
 }
 
+/// Clears a user's SSO link and signs them out everywhere. Returns `true` when
+/// the actor cleared their own link, and so is no longer signed in.
 #[post(
     "/api/v1/admin/users/clear-sso",
     auth_session: axum::Extension<AuthSession>,
     core_services: axum::Extension<Arc<CoreServices>>
 )]
-pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnError> {
+pub(crate) async fn admin_clear_user_sso(token: String) -> Result<bool, ServerFnError> {
     use bb_core::user::UserToken;
 
     let actor = authenticated_user(&auth_session)?;
@@ -494,11 +498,19 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<(), ServerFnEr
         return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
     }
 
-    core_services.user_service.clear_oidc_identity(user.id).await.map_err(to_server_err)?;
-
+    let is_self = user.id == actor.id();
+    let mut session_ids = core_services.user_service.clear_oidc_identity(user.id).await.map_err(to_server_err)?;
     tracing::info!(actor = %actor.username, target = %user.username, "Cleared SSO link");
 
-    Ok(())
+    if is_self {
+        // Evict the current session too, or this response would save it again.
+        session_ids.push(auth_session.session.get_session_id());
+    }
+    end_user_sessions(auth_session.session.get_store(), core_services.auth_service.as_ref(), user.id, &session_ids)
+        .await
+        .map_err(to_server_err)?;
+
+    Ok(is_self)
 }
 
 #[post(
@@ -822,6 +834,7 @@ fn UserModal(
     on_sso_cleared: EventHandler<()>,
 ) -> Element {
     let is_edit = editing.is_some();
+    let navigator = use_navigator();
 
     let initial_role = editing.as_ref().map_or(RoleChoice::User, |r| RoleChoice::from_caps(&r.capabilities));
     let editing_is_super = initial_role == RoleChoice::SuperAdmin;
@@ -1011,7 +1024,11 @@ fn UserModal(
                                 if confirm_clear_sso() {
                                     div { class: "mt-2 p-3 bg-red-50 border border-red-200 rounded-lg dark:bg-red-900/30 dark:border-red-800",
                                         p { class: "text-sm text-red-700 mb-2 dark:text-red-400",
-                                            "Their next SSO login will link whichever identity signs in with {stored_email}."
+                                            if is_self {
+                                                "This signs you out everywhere, including here. Your next SSO login will link whichever identity signs in with {stored_email}."
+                                            } else {
+                                                "This signs them out everywhere. Their next SSO login will link whichever identity signs in with {stored_email}."
+                                            }
                                         }
                                         div { class: "flex gap-2",
                                             button {
@@ -1024,7 +1041,13 @@ fn UserModal(
                                                     clearing_sso.set(true);
                                                     spawn(async move {
                                                         match admin_clear_user_sso(tok).await {
-                                                            Ok(()) => {
+                                                            Ok(true) => {
+                                                                // Signed out: leave as Logout does.
+                                                                *ACTIVE_LIBRARY.write() = None;
+                                                                navigator.push(Route::LandingPage { login_failed: None });
+                                                                return;
+                                                            }
+                                                            Ok(false) => {
                                                                 sso_linked.set(false);
                                                                 confirm_clear_sso.set(false);
                                                                 on_sso_cleared.call(());
