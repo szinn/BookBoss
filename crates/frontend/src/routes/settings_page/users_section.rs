@@ -521,6 +521,7 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<bool, ServerFn
     Ok(is_self)
 }
 
+/// Deletes a user and signs them out everywhere.
 #[post(
     "/api/v1/admin/users/delete",
     auth_session: axum::Extension<AuthSession>,
@@ -552,7 +553,22 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         return Err(ServerFnError::new("Cannot delete the Super Admin user"));
     }
 
-    core_services.user_service.delete_user(user.id).await.map_err(to_server_err)?;
+    let session_ids = core_services.user_service.delete_user(user.id).await.map_err(to_server_err)?;
+    tracing::info!(actor = %actor.username, target = %user.username, "Deleted user");
+
+    // The user is already gone, and any session left behind is anonymous, so a
+    // failure here is only logged.
+    if let Err(error) = end_user_sessions(
+        auth_session.session.get_store(),
+        core_services.auth_service.as_ref(),
+        user.id,
+        &session_ids,
+        None,
+    )
+    .await
+    {
+        tracing::error!(user_id = user.id, %error, "Failed to finish ending sessions after deleting a user");
+    }
 
     Ok(())
 }

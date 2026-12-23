@@ -1,9 +1,10 @@
 use std::{fmt::Debug, sync::Arc};
 
-use axum_session::{DatabaseError, DatabasePool};
+use axum_session::{DatabaseError, DatabasePool, SessionConfig};
 use axum_session_auth::{AuthConfig, HasPermission};
 use bb_core::{CoreServices, auth::NewSession, types::Capability, user::UserId};
 use chrono::DateTime;
+use time::Duration;
 
 use crate::server::AuthUser;
 
@@ -27,6 +28,13 @@ impl Debug for BackendSessionPool {
 /// Key under which `axum_session_auth` keeps the logged-in user's ID. Set on
 /// the `AuthConfig` by `auth_config`, so that `session_user_id` finds it.
 const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
+
+const DEFAULT_EXPIRATION_DURATION: Duration = Duration::days(7);
+
+/// The `SessionStore` configuration.
+pub(crate) fn session_config() -> SessionConfig {
+    SessionConfig::default().with_lifetime(DEFAULT_EXPIRATION_DURATION)
+}
 
 /// The `AuthSessionLayer` configuration.
 ///

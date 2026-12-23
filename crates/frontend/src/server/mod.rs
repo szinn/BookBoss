@@ -5,11 +5,10 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, Request},
 };
-use axum_session::{SessionConfig, SessionLayer, SessionStore};
+use axum_session::{SessionLayer, SessionStore};
 use axum_session_auth::AuthSessionLayer;
 use bb_core::{CoreServices, user::UserId};
 use dioxus::server::DioxusRouterExt;
-use time::Duration;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 use tower::ServiceBuilder;
 use tower_http::{
@@ -42,7 +41,6 @@ pub(crate) mod auth_user;
 pub(crate) use auth_user::AuthUser;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_EXPIRATION_DURATION: Duration = Duration::days(7);
 const MAX_REQUEST_BODY_SIZE: usize = 70 * 1024 * 1024; // 70 MiB
 
 pub struct FrontendSubsystem {
@@ -57,10 +55,9 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
 
         let core_services = self.core_services.clone();
         let backend_pool = BackendSessionPool::new(core_services.clone());
-        let session_config = SessionConfig::default().with_lifetime(DEFAULT_EXPIRATION_DURATION);
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
-        let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_config).await?;
+        let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_pool::session_config()).await?;
 
         let middleware = ServiceBuilder::new()
             .layer(CompressionLayer::new())

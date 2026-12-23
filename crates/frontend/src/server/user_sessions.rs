@@ -340,6 +340,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_own_password_keeps_the_current_session_with_production_session_saving() {
+        for change in OWN_CHANGES {
+            assert_own_change_keeps_only_the_current_session(&TestApp::with_production_session_saving().await, change).await;
+        }
+    }
+
+    #[tokio::test]
     async fn reusing_the_temporary_password_does_not_clear_the_forced_change() {
         for change in [OwnChange::Settings, OwnChange::Profile] {
             let app = TestApp::new().await;
@@ -390,5 +397,76 @@ mod tests {
         assert_eq!(ids_after, ids);
         assert_eq!(admin_browser.whoami(&app).await, "admin");
         assert_eq!(bob_browser.whoami(&app).await, "bob");
+    }
+
+    // ─── Deleting a user ─────────────────────────────────────────────────────
+
+    async fn delete_user(browser: &mut Browser, app: &TestApp, user: &User) -> (StatusCode, String) {
+        let args = json!({ "token": user.token.to_string() });
+        browser.call(app, Method::POST, "/api/v1/admin/users/delete", &args).await
+    }
+
+    async fn assert_delete_refused(browser: &mut Browser, app: &TestApp, target: &User, message: &str) {
+        let (status, body) = delete_user(browser, app, target).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(message), "{body}");
+    }
+
+    /// Deletes a user who is signed in twice, and returns them.
+    async fn assert_delete_signs_only_the_target_out(app: &TestApp) -> User {
+        let admin = app.add_linked_user("admin", &[Capability::Admin]).await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let carol = app.add_linked_user("carol", &[]).await;
+        let mut bob_laptop = app.sign_in(&bob).await;
+        let mut bob_phone = app.sign_in(&bob).await;
+        let bob_ids = app.session_ids().await;
+        assert_eq!(bob_ids.len(), 2);
+        assert!(bob_ids.iter().all(|id| app.is_in_memory(id)));
+        let mut admin_browser = app.sign_in(&admin).await;
+        let mut carol_browser = app.sign_in(&carol).await;
+
+        let (status, body) = delete_user(&mut admin_browser, app, &bob).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(app.services.user_service.find_by_id(bob.id).await.unwrap().is_none());
+        // A deleted user is anonymous even in a session that was left behind,
+        // so check the store itself, before the next requests add to it.
+        assert!(!bob_ids.iter().any(|id| app.is_in_memory(id)), "both sessions must be evicted");
+        assert_eq!(bob_laptop.whoami(app).await, ANONYMOUS);
+        assert_eq!(bob_phone.whoami(app).await, ANONYMOUS);
+        assert_eq!(admin_browser.whoami(app).await, "admin");
+        assert_eq!(carol_browser.whoami(app).await, "carol");
+        bob
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_signs_only_them_out() {
+        let app = TestApp::new().await;
+        let bob = assert_delete_signs_only_the_target_out(&app).await;
+
+        // The requests since the delete must not have saved their sessions
+        // again.
+        assert!(app.services.auth_service.delete_by_user_id(bob.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_succeeds_when_the_second_delete_fails() {
+        assert_delete_signs_only_the_target_out(&TestApp::with_failing_session_cleanup().await).await;
+    }
+
+    #[tokio::test]
+    async fn refused_deletes_leave_the_user_signed_in() {
+        let app = TestApp::new().await;
+        let owner = app.add_linked_user("owner", &[Capability::SuperAdmin]).await;
+        let admin = app.add_linked_user("admin", &[Capability::Admin]).await;
+        let mut owner_browser = app.sign_in(&owner).await;
+        let mut admin_browser = app.sign_in(&admin).await;
+
+        assert_delete_refused(&mut admin_browser, &app, &owner, "Cannot delete the Super Admin user").await;
+        assert_delete_refused(&mut admin_browser, &app, &admin, "You cannot delete your own account").await;
+        assert_delete_refused(&mut owner_browser, &app, &owner, "You cannot delete your own account").await;
+
+        assert_eq!(owner_browser.whoami(&app).await, "owner");
+        assert_eq!(admin_browser.whoami(&app).await, "admin");
     }
 }

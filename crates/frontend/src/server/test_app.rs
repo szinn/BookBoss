@@ -29,7 +29,10 @@ use dioxus::server::DioxusRouterExt;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
-use crate::server::{AuthSession, AuthUser, BackendSessionPool, session_pool::auth_config};
+use crate::server::{
+    AuthSession, AuthUser, BackendSessionPool,
+    session_pool::{auth_config, session_config},
+};
 
 /// What `Browser::whoami` returns when nobody is signed in.
 pub(crate) const ANONYMOUS: &str = "";
@@ -57,9 +60,16 @@ impl TestApp {
         Self::with_services(|_| {}).await
     }
 
+    /// An app that saves sessions only when production would. The others save
+    /// on every response, so that any session left in memory is certain to come
+    /// back.
+    pub(crate) async fn with_production_session_saving() -> Self {
+        Self::build(session_config(), |_| {}).await
+    }
+
     /// An app where `AuthService::delete_by_user_id` always fails. Password
-    /// changes delete sessions in their own transaction first, so only the
-    /// cleanup after that is affected.
+    /// changes and user deletion delete sessions in their own transaction
+    /// first, so only the cleanup after that is affected.
     pub(crate) async fn with_failing_session_cleanup() -> Self {
         Self::with_services(|services| services.auth_service = Arc::new(FailingSessionCleanup(services.auth_service.clone()))).await
     }
@@ -75,6 +85,10 @@ impl TestApp {
     }
 
     async fn with_services(wrap: impl FnOnce(&mut CoreServices)) -> Self {
+        Self::build(session_config().with_always_save(true), wrap).await
+    }
+
+    async fn build(config: SessionConfig, wrap: impl FnOnce(&mut CoreServices)) -> Self {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let repository_service = bb_database::create_repository_service(db).await.unwrap();
         let external = bb_core::test_support::default_external_services_builder()
@@ -85,9 +99,6 @@ impl TestApp {
         let core_services = Arc::get_mut(&mut services).expect("services are not shared yet");
         wrap(core_services);
         let pool = BackendSessionPool::new(services.clone());
-        // Save on every response, rather than only on some, so that any
-        // session left in memory is certain to come back.
-        let config = SessionConfig::default().with_always_save(true);
         let store = SessionStore::new(Some(pool.clone()), config).await.unwrap();
         let gate = Arc::new(Gate::default());
 
@@ -142,6 +153,11 @@ impl TestApp {
 
     pub(crate) async fn session_ids(&self) -> Vec<String> {
         self.services.auth_service.get_ids().await.unwrap()
+    }
+
+    /// Whether a session is in the in-memory store.
+    pub(crate) fn is_in_memory(&self, session_id: &str) -> bool {
+        self.store.verify(session_id.to_owned()).is_ok()
     }
 }
 
