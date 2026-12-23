@@ -54,7 +54,8 @@ pub async fn loyalty_benefits(_kobo: KoboDevice) -> impl IntoResponse {
 /// request headers and returning response headers. This covers auth, user
 /// profile, analytics, and any other store endpoint the firmware needs.
 ///
-/// Falls back to `200 {}` if the store is unreachable.
+/// Falls back to `200 {}` if there is no reply from the store (unreachable,
+/// failed or too slow).
 pub async fn catch_all(
     kobo: KoboDevice,
     method: Method,

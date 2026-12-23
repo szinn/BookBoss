@@ -10,8 +10,9 @@
 //! Everything else — including `device_auth` and `device_refresh` — stays
 //! pointing at the real Kobo store so the device manages its own auth.
 //!
-//! If the store is unreachable we fall back to the native resource map captured
-//! from a real handshake so the device can still sync books.
+//! If there is no usable reply from the store (unreachable, too slow, an error
+//! status or unexpected content) we fall back to the native resource map
+//! captured from a real handshake so the device can still sync books.
 //!
 //! The `x-kobo-apitoken: e30=` header (`e30=` = base64 of `{}`) is required
 //! by the Kobo firmware to consider initialization successful.
@@ -91,7 +92,7 @@ fn build_response_json(store_result: Option<&(axum::http::StatusCode, HeaderMap,
             tracing::warn!("Kobo store init response was not valid JSON; using fallback resources");
         }
     } else {
-        tracing::warn!("Kobo store unreachable for initialization; using fallback resources");
+        tracing::warn!("no reply from Kobo store for initialization; using fallback resources");
     }
 
     fallback_response(base, t)
@@ -121,10 +122,10 @@ fn patch_resources(store_json: &mut Value, base: &str, t: &str) {
 }
 
 /// Full resource map captured from a real Kobo store initialization response.
-/// Used as the base when the store is unreachable.
+/// Used as the base when the store gives no usable reply.
 const NATIVE_KOBO_RESOURCES_JSON: &str = include_str!("native_kobo_resources.json");
 
-/// Fallback response when the store is unreachable.
+/// Fallback response when the store gives no usable reply.
 ///
 /// Uses the full native resources as the base (so all standard Kobo store
 /// features are present), then patches our own entries on top.
@@ -136,6 +137,20 @@ fn fallback_response(base: &str, t: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn no_store_reply_gives_the_bundled_resources_with_our_urls() {
+        let response = build_response_json(None, "https://books.example", "MYTOKEN");
+
+        let resources = &response["Resources"];
+        let bundled: Value = serde_json::from_str(NATIVE_KOBO_RESOURCES_JSON).expect("bundled resources");
+        assert_eq!(resources["device_auth"], bundled["Resources"]["device_auth"]);
+        assert!(resources["device_auth"].is_string());
+        assert_eq!(resources["image_host"], "https://books.example");
+        assert_eq!(resources["library_sync"], "https://books.example/kobo/MYTOKEN/v1/library/sync");
+        assert_eq!(resources["library_metadata"], "https://books.example/kobo/MYTOKEN/v1/library/{Ids}/metadata");
+    }
 
     #[test]
     fn resources_library_sync_url() {

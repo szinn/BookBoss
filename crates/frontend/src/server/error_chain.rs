@@ -1,7 +1,7 @@
 /// Walks an error's source chain and concatenates each layer's `Display`.
-/// `openidconnect`'s and `reqwest`'s errors expose useful detail (DNS,
-/// TLS, connection refused, etc.) only in their source chain — the
-/// top-level message is often a generic "Request failed".
+/// HTTP client errors (`reqwest`, `openidconnect`) expose useful detail (DNS,
+/// TLS, connection refused, etc.) only in their source chain — the top-level
+/// message is often generic.
 pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut msg = err.to_string();
     let mut source = err.source();
