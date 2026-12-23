@@ -8,11 +8,18 @@
 //! real `Resources` map (auth URLs, store endpoints, etc.), then overwrite
 //! only the entries we serve ourselves (images, library sync, metadata).
 //! Everything else — including `device_auth` and `device_refresh` — stays
-//! pointing at the real Kobo store so the device manages its own auth.
+//! pointing at the real Kobo store. Devices also send sign-in requests through
+//! the sync address (`api_endpoint`), where the catch-all passes them on to the
+//! store.
 //!
-//! If there is no usable reply from the store (unreachable, too slow, an error
-//! status or unexpected content) we fall back to the native resource map
-//! captured from a real handshake so the device can still sync books.
+//! If the store answers 401 `ExpiredToken`, that reply is passed on unchanged,
+//! without the `x-kobo-apitoken` header, so the device can renew its token and
+//! initialize again.
+//!
+//! If there is otherwise no usable reply from the store (unreachable, too slow,
+//! another error status or unexpected content) we fall back to the native
+//! resource map captured from a real handshake so the device can still sync
+//! books.
 //!
 //! The `x-kobo-apitoken: e30=` header (`e30=` = base64 of `{}`) is required
 //! by the Kobo firmware to consider initialization successful.
@@ -20,8 +27,8 @@
 use axum::{
     Json,
     body::Bytes,
-    http::{HeaderMap, HeaderName, HeaderValue, Method},
-    response::IntoResponse,
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,14 +70,29 @@ pub async fn handle(kobo: KoboDevice, method: Method, req_headers: HeaderMap, bo
     // 1. Proxy to the real Kobo store.
     let store_result = proxy::proxy_to_store("/v1/initialization", method, &req_headers, body).await;
 
-    // 2. Build the response JSON.
+    // 2. Answer the device.
+    respond(store_result, base, t)
+}
+
+/// Turn the store's reply, or the lack of one, into the reply to the device.
+fn respond(store_result: Option<(StatusCode, HeaderMap, Bytes)>, base: &str, t: &str) -> Response {
+    if store_result.as_ref().is_some_and(|(status, _, body)| is_expired_token(*status, body)) {
+        tracing::info!("Kobo store token expired; passing the 401 on to the device");
+        return proxy::into_fallback_response(store_result);
+    }
+
     let response_json = build_response_json(store_result.as_ref(), base, t);
 
-    // 4. x-kobo-apitoken header is required by the Kobo firmware.
+    // x-kobo-apitoken header is required by the Kobo firmware.
     let mut headers = HeaderMap::new();
     headers.insert(HeaderName::from_static("x-kobo-apitoken"), HeaderValue::from_static("e30="));
 
-    (headers, Json(response_json))
+    (headers, Json(response_json)).into_response()
+}
+
+/// Whether the store is saying that the device's store token has expired.
+fn is_expired_token(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::UNAUTHORIZED && serde_json::from_slice::<Value>(body).is_ok_and(|json| json["ResponseStatus"]["ErrorCode"] == "ExpiredToken")
 }
 
 /// Build the full init response JSON.
@@ -78,7 +100,7 @@ pub async fn handle(kobo: KoboDevice, method: Method, req_headers: HeaderMap, bo
 /// If the store returned a parseable response, patch `Resources` in-place
 /// and return the store's full JSON (preserving any extra fields). Otherwise
 /// fall back to our own minimal response shape.
-fn build_response_json(store_result: Option<&(axum::http::StatusCode, HeaderMap, Bytes)>, base: &str, t: &str) -> Value {
+fn build_response_json(store_result: Option<&(StatusCode, HeaderMap, Bytes)>, base: &str, t: &str) -> Value {
     if let Some((status, _, store_bytes)) = store_result {
         if !status.is_success() {
             tracing::warn!(%status, "Kobo store init returned error status; using fallback resources");
@@ -137,6 +159,8 @@ fn fallback_response(base: &str, t: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::header;
+
     use super::*;
 
     #[test]
@@ -150,6 +174,78 @@ mod tests {
         assert_eq!(resources["image_host"], "https://books.example");
         assert_eq!(resources["library_sync"], "https://books.example/kobo/MYTOKEN/v1/library/sync");
         assert_eq!(resources["library_metadata"], "https://books.example/kobo/MYTOKEN/v1/library/{Ids}/metadata");
+    }
+
+    const BASE: &str = "https://books.example";
+    const EXPIRED: &str = r#"{"ResponseStatus":{"ErrorCode":"ExpiredToken","Message":"Expired token"}}"#;
+
+    fn store_reply(status: StatusCode, body: &'static str) -> (StatusCode, HeaderMap, Bytes) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        (status, headers, Bytes::from_static(body.as_bytes()))
+    }
+
+    async fn parts(response: Response) -> (StatusCode, HeaderMap, Bytes) {
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+        (parts.status, parts.headers, body)
+    }
+
+    /// Checks for a successful initialization with our URLs, and returns the
+    /// resources.
+    async fn assert_initialized(case: &str, response: Response) -> Value {
+        let (status, headers, body) = parts(response).await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(headers.get("x-kobo-apitoken").and_then(|v| v.to_str().ok()), Some("e30="), "{case}");
+        let mut json: Value = serde_json::from_slice(&body).expect(case);
+        let resources = json["Resources"].take();
+        assert_eq!(resources["library_sync"], "https://books.example/kobo/MYTOKEN/v1/library/sync", "{case}");
+        resources
+    }
+
+    #[tokio::test]
+    async fn an_expired_store_token_is_passed_on_to_the_device() {
+        let response = respond(Some(store_reply(StatusCode::UNAUTHORIZED, EXPIRED)), BASE, "MYTOKEN");
+
+        let (status, headers, body) = parts(response).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json; charset=utf-8");
+        assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
+        assert!(!headers.contains_key("x-kobo-apitoken"));
+        assert_eq!(body, EXPIRED);
+    }
+
+    #[tokio::test]
+    async fn other_store_failures_give_the_bundled_resources() {
+        let cases = [
+            (
+                "another 401",
+                Some(store_reply(StatusCode::UNAUTHORIZED, r#"{"ResponseStatus":{"ErrorCode":"InvalidToken"}}"#)),
+            ),
+            ("401 without an error code", Some(store_reply(StatusCode::UNAUTHORIZED, "{}"))),
+            ("401 that is not JSON", Some(store_reply(StatusCode::UNAUTHORIZED, "ExpiredToken"))),
+            ("403", Some(store_reply(StatusCode::FORBIDDEN, EXPIRED))),
+            ("500", Some(store_reply(StatusCode::INTERNAL_SERVER_ERROR, EXPIRED))),
+            ("no reply", None),
+        ];
+        let bundled: Value = serde_json::from_str(NATIVE_KOBO_RESOURCES_JSON).expect("bundled resources");
+
+        for (case, store_result) in cases {
+            let resources = assert_initialized(case, respond(store_result, BASE, "MYTOKEN")).await;
+
+            assert_eq!(resources["device_auth"], bundled["Resources"]["device_auth"], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_reply_is_patched_with_our_urls() {
+        let store_result = Some(store_reply(StatusCode::OK, r#"{"Resources":{"device_auth":"https://store.example/auth"}}"#));
+
+        let resources = assert_initialized("200", respond(store_result, BASE, "MYTOKEN")).await;
+
+        assert_eq!(resources["device_auth"], "https://store.example/auth");
+        assert_eq!(resources["image_host"], BASE);
     }
 
     #[test]
