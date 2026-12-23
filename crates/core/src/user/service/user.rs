@@ -12,6 +12,10 @@ use crate::{
 pub trait UserService: Send + Sync {
     async fn add_user(&self, user: NewUser) -> Result<User, Error>;
     async fn update_user(&self, user: User) -> Result<User, Error>;
+    /// Saves the user and deletes their sessions in one transaction, returning
+    /// the deleted session IDs. Callers must also evict those IDs from any
+    /// in-memory session store.
+    async fn update_user_and_end_sessions(&self, user: User) -> Result<Vec<String>, Error>;
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error>;
     async fn delete_user(&self, id: UserId) -> Result<User, Error>;
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error>;
@@ -41,6 +45,13 @@ impl UserService for UserServiceImpl {
 
     async fn update_user(&self, user: User) -> Result<User, Error> {
         with_transaction!(self, user_repository, |tx| user_repository.update_user(tx, user).await)
+    }
+
+    async fn update_user_and_end_sessions(&self, user: User) -> Result<Vec<String>, Error> {
+        with_transaction!(self, user_repository, session_repository, |tx| {
+            let user = user_repository.update_user(tx, user).await?;
+            session_repository.delete_by_user_id(tx, user.id).await
+        })
     }
 
     async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error> {
@@ -438,7 +449,7 @@ mod tests {
 
     // ─── clear_oidc_identity ─────────────────────────────────────────────────
 
-    fn create_service_for_clear(user_repo: MockUserRepository, session_repo: MockSessionRepository) -> UserServiceImpl {
+    fn create_service_with_sessions(user_repo: MockUserRepository, session_repo: MockSessionRepository) -> UserServiceImpl {
         let repository_service = Arc::new(
             crate::repository::testing::default_repository_service_builder()
                 .user_repository(Arc::new(user_repo))
@@ -463,7 +474,7 @@ mod tests {
             .withf(|_, id| *id == 7)
             .times(1)
             .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
-        let svc = create_service_for_clear(user_repo, session_repo);
+        let svc = create_service_with_sessions(user_repo, session_repo);
 
         let deleted = svc.clear_oidc_identity(7).await.unwrap();
 
@@ -478,7 +489,7 @@ mod tests {
         session_repo
             .expect_delete_by_user_id()
             .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
-        let svc = create_service_for_clear(user_repo, session_repo);
+        let svc = create_service_with_sessions(user_repo, session_repo);
 
         let result = svc.clear_oidc_identity(7).await;
 
@@ -493,10 +504,70 @@ mod tests {
             .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::NotFound)) }));
         let mut session_repo = MockSessionRepository::new();
         session_repo.expect_delete_by_user_id().times(0);
-        let svc = create_service_for_clear(user_repo, session_repo);
+        let svc = create_service_with_sessions(user_repo, session_repo);
 
         let result = svc.clear_oidc_identity(7).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound))));
+    }
+
+    // ─── update_user_and_end_sessions ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_update_user_and_end_sessions_returns_deleted_session_ids() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_update_user()
+            .withf(|_, user| user.id == 7 && user.password_hash == "newhash")
+            .times(1)
+            .returning(|_, user| Box::pin(async move { Ok(user) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let svc = create_service_with_sessions(user_repo, session_repo);
+
+        let deleted = svc
+            .update_user_and_end_sessions(User::fake(7, "alice", "newhash", "alice@example.com", HashSet::new()))
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, ["sess-1", "sess-2"]);
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_end_sessions_update_error_keeps_sessions() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo
+            .expect_update_user()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Conflict)) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let svc = create_service_with_sessions(user_repo, session_repo);
+
+        let result = svc
+            .update_user_and_end_sessions(User::fake(7, "alice", "newhash", "alice@example.com", HashSet::new()))
+            .await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))));
+    }
+
+    #[tokio::test]
+    async fn test_update_user_and_end_sessions_propagates_session_delete_error() {
+        let mut user_repo = MockUserRepository::new();
+        user_repo.expect_update_user().returning(|_, user| Box::pin(async move { Ok(user) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
+        let svc = create_service_with_sessions(user_repo, session_repo);
+
+        let result = svc
+            .update_user_and_end_sessions(User::fake(7, "alice", "newhash", "alice@example.com", HashSet::new()))
+            .await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
     }
 }

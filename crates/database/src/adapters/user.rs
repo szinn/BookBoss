@@ -84,7 +84,12 @@ impl UserRepository for UserRepositoryAdapter {
         }
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
+        // Lock the row so the version check and the write are atomic: a
+        // concurrent writer waits here and then sees the new version. SQLite
+        // has no row locks (no clause is emitted) and serialises writers
+        // itself.
         let existing = prelude::Users::find_by_id(user.id as i64)
+            .lock_exclusive()
             .one(transaction)
             .await
             .map_err(handle_dberr)?

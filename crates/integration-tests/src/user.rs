@@ -1,14 +1,15 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration as StdDuration};
 
 use async_trait::async_trait;
 use bb_core::{
     CoreServices, Error, RepositoryError,
-    auth::{NewSession, Session, SessionRepository},
+    auth::{ForcedPasswordChange, NewSession, Session, SessionRepository},
     repository::{RepositoryService, RepositoryServiceBuilder, Transaction, read_only_transaction, transaction},
     shelf::{NewShelf, ShelfType},
-    user::{OidcIdentity, UserId},
+    user::{OidcIdentity, User, UserId},
 };
 use chrono::{Duration, Utc};
+use tokio::time::timeout;
 
 use crate::{context::TestContext, fixtures, setup};
 
@@ -169,6 +170,149 @@ async fn clear_oidc_identity_rolls_back_unlink_when_session_delete_fails() {
     let alice = ctx.services.user_service.find_by_id(alice.id).await.unwrap().unwrap();
     assert_eq!(alice.oidc_identity, Some(identity), "unlink should be rolled back");
     assert!(ctx.services.auth_service.exists("alice-1").await.unwrap());
+}
+
+/// A forced password change works once: the temporary password is spent, and
+/// only the target's sessions end.
+#[tokio::test]
+async fn forced_password_change_succeeds_once_and_ends_only_the_targets_sessions() {
+    let ctx = setup().await;
+    let alice = force_password_change(&ctx, "forced_alice").await;
+    let bob = fixtures::insert_user(&ctx.repos, "forced_bob").await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    store_session(&ctx, "alice-2", Some(alice.id)).await;
+    store_session(&ctx, "bob-1", Some(bob.id)).await;
+    store_session(&ctx, "anonymous", None).await;
+    let auth = &ctx.services.auth_service;
+
+    let result = auth
+        .complete_forced_password_change("forced_alice", "password123!", "new-password-1!")
+        .await
+        .unwrap();
+
+    let ForcedPasswordChange::Changed { user, mut ended_session_ids } = result else {
+        panic!("expected Changed, got {result:?}");
+    };
+    ended_session_ids.sort();
+    assert_eq!(ended_session_ids, ["alice-1", "alice-2"]);
+    assert_eq!(user.version, alice.version + 1);
+    assert_eq!(remaining_sessions(&ctx).await, ["anonymous", "bob-1"]);
+    let saved = ctx.services.user_service.find_by_id(alice.id).await.unwrap().unwrap();
+    assert!(!saved.change_password_on_login);
+    assert!(saved.check_password("new-password-1!"));
+
+    let again = auth
+        .complete_forced_password_change("forced_alice", "password123!", "new-password-2!")
+        .await
+        .unwrap();
+    assert!(matches!(again, ForcedPasswordChange::Rejected));
+}
+
+/// If the sessions cannot be deleted, the forced change is rolled back.
+#[tokio::test]
+async fn forced_password_change_rolls_back_when_session_delete_fails() {
+    let ctx = setup().await;
+    let alice = force_password_change(&ctx, "forced_rollback").await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    let services = services_with_failing_session_delete(&ctx.repos);
+
+    let result = services
+        .auth_service
+        .complete_forced_password_change("forced_rollback", "password123!", "new-password-1!")
+        .await;
+
+    assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    let saved = ctx.services.user_service.find_by_id(alice.id).await.unwrap().unwrap();
+    assert!(saved.change_password_on_login, "flag should be rolled back");
+    assert!(saved.check_password("password123!"), "password should be rolled back");
+    assert!(ctx.services.auth_service.exists("alice-1").await.unwrap());
+}
+
+/// Saving a user and ending their sessions leaves everyone else signed in.
+#[tokio::test]
+async fn update_user_and_end_sessions_ends_only_the_targets_sessions() {
+    let ctx = setup().await;
+    let mut alice = fixtures::insert_user(&ctx.repos, "reset_alice").await;
+    let bob = fixtures::insert_user(&ctx.repos, "reset_bob").await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    store_session(&ctx, "bob-1", Some(bob.id)).await;
+    store_session(&ctx, "anonymous", None).await;
+    alice.password_hash = User::encrypt_password("new-password-1!").unwrap();
+    alice.change_password_on_login = true;
+
+    let ended = ctx.services.user_service.update_user_and_end_sessions(alice.clone()).await.unwrap();
+
+    assert_eq!(ended, ["alice-1"]);
+    assert_eq!(remaining_sessions(&ctx).await, ["anonymous", "bob-1"]);
+    let saved = ctx.services.user_service.find_by_id(alice.id).await.unwrap().unwrap();
+    assert!(saved.change_password_on_login);
+    assert!(saved.check_password("new-password-1!"));
+}
+
+/// If the sessions cannot be deleted, the save is rolled back with them.
+#[tokio::test]
+async fn update_user_and_end_sessions_rolls_back_when_session_delete_fails() {
+    let ctx = setup().await;
+    let mut alice = fixtures::insert_user(&ctx.repos, "reset_rollback").await;
+    store_session(&ctx, "alice-1", Some(alice.id)).await;
+    let services = services_with_failing_session_delete(&ctx.repos);
+    alice.password_hash = User::encrypt_password("new-password-1!").unwrap();
+    alice.change_password_on_login = true;
+
+    let result = services.user_service.update_user_and_end_sessions(alice.clone()).await;
+
+    assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
+    let saved = ctx.services.user_service.find_by_id(alice.id).await.unwrap().unwrap();
+    assert!(!saved.change_password_on_login, "flag should be rolled back");
+    assert!(saved.check_password("password123!"), "password should be rolled back");
+    assert!(ctx.services.auth_service.exists("alice-1").await.unwrap());
+}
+
+/// A save made with a version read before another, still uncommitted, save must
+/// wait for it and then conflict rather than overwrite it.
+#[tokio::test]
+async fn update_user_conflicts_with_a_concurrent_uncommitted_update() {
+    let ctx = setup().await;
+    let stale = fixtures::insert_user(&ctx.repos, "race_alice").await;
+    let mut reset = stale.clone();
+    reset.password_hash = User::encrypt_password("reset-password-1!").unwrap();
+    reset.change_password_on_login = true;
+    let mut overwrite = stale;
+    overwrite.password_hash = User::encrypt_password("stale-password-1!").unwrap();
+    let user_id = overwrite.id;
+
+    let tx = ctx.repos.repository().begin().await.unwrap();
+    ctx.repos.user_repository().update_user(&*tx, reset).await.unwrap();
+
+    let services = ctx.services.clone();
+    let mut waiting = tokio::spawn(async move { services.user_service.update_user_and_end_sessions(overwrite).await });
+    assert!(
+        timeout(StdDuration::from_millis(500), &mut waiting).await.is_err(),
+        "the second save should wait for the first"
+    );
+    tx.commit().await.unwrap();
+    let result = timeout(StdDuration::from_secs(10), waiting)
+        .await
+        .expect("the second save should finish once the first commits")
+        .unwrap();
+
+    assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))), "got {result:?}");
+    let saved = ctx.services.user_service.find_by_id(user_id).await.unwrap().unwrap();
+    assert!(saved.check_password("reset-password-1!"), "the first save should be kept");
+    assert!(saved.change_password_on_login);
+}
+
+/// A user with password `password123!` who must change it at next login.
+async fn force_password_change(ctx: &TestContext, username: &str) -> User {
+    let mut user = fixtures::insert_user(&ctx.repos, username).await;
+    user.change_password_on_login = true;
+    ctx.services.user_service.update_user(user).await.unwrap()
+}
+
+async fn remaining_sessions(ctx: &TestContext) -> Vec<String> {
+    let mut ids = ctx.services.auth_service.get_ids().await.unwrap();
+    ids.sort();
+    ids
 }
 
 async fn link_identity(ctx: &TestContext, user_id: UserId, subject: &str) -> OidcIdentity {

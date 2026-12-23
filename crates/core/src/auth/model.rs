@@ -55,3 +55,18 @@ pub enum OidcLoginOutcome {
     /// Email matched a user linked to another identity (including a lost race).
     AlreadyLinked(User),
 }
+
+/// Result of a forced password change.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant, reason = "short-lived return value; not worth boxing the user")]
+pub enum ForcedPasswordChange {
+    /// The new password was saved and the user's sessions were deleted.
+    /// Callers must also evict `ended_session_ids` from any in-memory session
+    /// store.
+    Changed { user: User, ended_session_ids: Vec<String> },
+    /// The new password equals the current one; nothing was saved.
+    Unchanged,
+    /// Unknown user, wrong current password, or no change is required. These
+    /// are deliberately indistinguishable.
+    Rejected,
+}

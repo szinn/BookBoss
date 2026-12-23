@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     Error, RepositoryError,
-    auth::{NewSession, OidcLoginOutcome, Session},
+    auth::{ForcedPasswordChange, NewSession, OidcLoginOutcome, Session},
     repository::RepositoryService,
     types::EmailAddress,
     user::{OidcIdentity, User, UserId},
@@ -25,11 +25,22 @@ pub trait AuthService: Send + Sync {
     async fn delete_all(&self) -> Result<(), Error>;
     async fn get_ids(&self) -> Result<Vec<String>, Error>;
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error>;
+    /// Completes a password change required at login, authorised by the current
+    /// (temporary) password. Saves the new password, clears the requirement and
+    /// deletes the user's sessions in one transaction. The new password's
+    /// strength is not checked here: callers must validate it first.
+    async fn complete_forced_password_change(&self, username: &str, current_password: &str, new_password: &str) -> Result<ForcedPasswordChange, Error>;
     /// Resolves an OIDC login to a BookBoss user. A user already linked to
     /// `identity` is logged in regardless of `email`. Otherwise the user whose
     /// email matches is linked on first use, provided they are not already
     /// linked to a different identity.
     async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error>;
+}
+
+/// Delay when the user isn't found to normalise response time and prevent
+/// username enumeration via timing attacks.
+async fn delay_for_unknown_user() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 pub(crate) struct AuthServiceImpl {
@@ -122,13 +133,37 @@ impl AuthService for AuthServiceImpl {
             Some(user) if user.check_password(&password) => Ok(Some(user)),
             Some(_) => Ok(None),
             None => {
-                // Delay when the user isn't found to normalise response time
-                // and prevent username enumeration via timing
-                // attacks.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                delay_for_unknown_user().await;
                 Ok(None)
             }
         }
+    }
+
+    async fn complete_forced_password_change(&self, username: &str, current_password: &str, new_password: &str) -> Result<ForcedPasswordChange, Error> {
+        let username = username.to_owned();
+        let user = with_read_only_transaction!(self, user_repository, |tx| user_repository.find_by_username(tx, &username).await)?;
+        let Some(mut user) = user else {
+            delay_for_unknown_user().await;
+            return Ok(ForcedPasswordChange::Rejected);
+        };
+        if !user.check_password(current_password) || !user.change_password_on_login {
+            return Ok(ForcedPasswordChange::Rejected);
+        }
+        if new_password == current_password {
+            return Ok(ForcedPasswordChange::Unchanged);
+        }
+
+        // Hashing is slow, so do it before opening the write transaction. The
+        // version check in `update_user` rejects the save if the user changed
+        // (e.g. an admin reset) since it was read.
+        user.password_hash = User::encrypt_password(new_password)?;
+        user.change_password_on_login = false;
+
+        with_transaction!(self, user_repository, session_repository, |tx| {
+            let user = user_repository.update_user(tx, user).await?;
+            let ended_session_ids = session_repository.delete_by_user_id(tx, user.id).await?;
+            Ok(ForcedPasswordChange::Changed { user, ended_session_ids })
+        })
     }
 }
 
@@ -141,8 +176,8 @@ mod tests {
     use super::{AuthService, AuthServiceImpl};
     use crate::{
         Error, RepositoryError,
-        auth::{NewSession, OidcLoginOutcome, Session, SessionBuilder, repository::MockSessionRepository},
-        user::{OidcIdentity, repository::user::MockUserRepository},
+        auth::{ForcedPasswordChange, NewSession, OidcLoginOutcome, Session, SessionBuilder, repository::MockSessionRepository},
+        user::{OidcIdentity, User, repository::user::MockUserRepository},
     };
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -707,5 +742,141 @@ mod tests {
         let result = svc.resolve_oidc_login(oidc_identity("sub-1"), Some(email("alice@example.com"))).await;
 
         assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Constraint(_)))));
+    }
+
+    // ─── complete_forced_password_change ─────────────────────────────────────
+
+    fn forced_user(change_password_on_login: bool) -> User {
+        let hash = User::encrypt_password("temp-password").unwrap();
+        let mut user = User::fake(7, "alice", hash, "alice@example.com", HashSet::new());
+        user.version = 3;
+        user.change_password_on_login = change_password_on_login;
+        user
+    }
+
+    fn user_repo_finding(found: Option<User>) -> MockUserRepository {
+        let mut repo = MockUserRepository::new();
+        repo.expect_find_by_username()
+            .withf(|_, username| username == "alice")
+            .times(1)
+            .returning(move |_, _| {
+                let found = found.clone();
+                Box::pin(async move { Ok(found) })
+            });
+        repo
+    }
+
+    fn create_forced_change_service(user_mock: MockUserRepository, session_mock: MockSessionRepository) -> AuthServiceImpl {
+        let repository_service = Arc::new(
+            crate::repository::testing::default_repository_service_builder()
+                .user_repository(Arc::new(user_mock))
+                .session_repository(Arc::new(session_mock))
+                .build()
+                .expect("all fields provided"),
+        );
+        AuthServiceImpl::new(repository_service)
+    }
+
+    /// Runs the change against mocks that fail the test if anything is saved or
+    /// any session is deleted.
+    async fn forced_change_without_writes(found: Option<User>, current: &str, new: &str) -> ForcedPasswordChange {
+        let mut user_repo = user_repo_finding(found);
+        user_repo.expect_update_user().times(0);
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let svc = create_forced_change_service(user_repo, session_repo);
+
+        svc.complete_forced_password_change("alice", current, new).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_saves_password_and_ends_sessions() {
+        let mut user_repo = user_repo_finding(Some(forced_user(true)));
+        user_repo
+            .expect_update_user()
+            .withf(|_, user| user.id == 7 && user.version == 3 && !user.change_password_on_login && user.check_password("new-password"))
+            .times(1)
+            .returning(|_, mut user| {
+                user.version += 1;
+                Box::pin(async move { Ok(user) })
+            });
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .withf(|_, id| *id == 7)
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(vec!["sess-1".to_owned(), "sess-2".to_owned()]) }));
+        let svc = create_forced_change_service(user_repo, session_repo);
+
+        let result = svc.complete_forced_password_change("alice", "temp-password", "new-password").await.unwrap();
+
+        match result {
+            ForcedPasswordChange::Changed { user, ended_session_ids } => {
+                assert_eq!(user.version, 4);
+                assert!(!user.change_password_on_login);
+                assert_eq!(ended_session_ids, ["sess-1", "sess-2"]);
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_rejects_unknown_user() {
+        let result = forced_change_without_writes(None, "temp-password", "new-password").await;
+
+        assert!(matches!(result, ForcedPasswordChange::Rejected));
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_rejects_wrong_password() {
+        // Also when the new password equals the wrong one: that must not read
+        // as `Unchanged`.
+        let result = forced_change_without_writes(Some(forced_user(true)), "wrong", "wrong").await;
+
+        assert!(matches!(result, ForcedPasswordChange::Rejected));
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_rejects_user_without_the_flag() {
+        let result = forced_change_without_writes(Some(forced_user(false)), "temp-password", "new-password").await;
+
+        assert!(matches!(result, ForcedPasswordChange::Rejected));
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_reports_an_unchanged_password() {
+        let result = forced_change_without_writes(Some(forced_user(true)), "temp-password", "temp-password").await;
+
+        assert!(matches!(result, ForcedPasswordChange::Unchanged));
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_returns_version_conflict() {
+        let mut user_repo = user_repo_finding(Some(forced_user(true)));
+        user_repo
+            .expect_update_user()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Conflict)) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_delete_by_user_id().times(0);
+        let svc = create_forced_change_service(user_repo, session_repo);
+
+        let result = svc.complete_forced_password_change("alice", "temp-password", "new-password").await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Conflict))));
+    }
+
+    #[tokio::test]
+    async fn test_forced_password_change_returns_session_delete_error() {
+        let mut user_repo = user_repo_finding(Some(forced_user(true)));
+        user_repo.expect_update_user().returning(|_, user| Box::pin(async move { Ok(user) }));
+        let mut session_repo = MockSessionRepository::new();
+        session_repo
+            .expect_delete_by_user_id()
+            .returning(|_, _| Box::pin(async { Err(Error::RepositoryError(RepositoryError::Database("db error".into()))) }));
+        let svc = create_forced_change_service(user_repo, session_repo);
+
+        let result = svc.complete_forced_password_change("alice", "temp-password", "new-password").await;
+
+        assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::Database(_)))));
     }
 }
