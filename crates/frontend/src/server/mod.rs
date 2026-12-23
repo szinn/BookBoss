@@ -22,12 +22,15 @@ use crate::{BookBossFrontend, FrontendConfig, OidcConfig};
 
 pub(crate) mod covers;
 pub(crate) mod downloads;
+pub(crate) mod error_chain;
 pub(crate) mod events;
 pub(crate) mod kobo;
 pub(crate) mod koreader;
 pub(crate) mod oidc;
 pub(crate) mod opds;
 pub(crate) mod session_pool;
+#[cfg(test)]
+pub(crate) mod stalled_server;
 #[cfg(test)]
 pub(crate) mod test_app;
 pub(crate) mod user_sessions;

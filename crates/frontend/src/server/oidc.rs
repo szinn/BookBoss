@@ -35,7 +35,7 @@ use openidconnect::{
 use serde::Deserialize;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::OidcConfig;
+use crate::{OidcConfig, server::error_chain::error_chain};
 
 /// OIDC in-flight state entries expire 5 minutes after creation. Authorization
 /// code flow round-trips are typically a few seconds; 5 minutes is generous.
@@ -66,21 +66,6 @@ fn oidc_http_client(connect_timeout: Duration, request_timeout: Duration) -> Res
     let builder = builder.no_proxy();
 
     builder.build()
-}
-
-/// Walks an error's source chain and concatenates each layer's `Display`.
-/// `openidconnect`'s and `reqwest`'s errors expose useful detail (DNS,
-/// TLS, connection refused, etc.) only in their source chain — the
-/// top-level message is often a generic "Request failed".
-fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut msg = err.to_string();
-    let mut source = err.source();
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    msg
 }
 
 /// Query parameters returned by the IdP on the callback redirect.
@@ -554,6 +539,7 @@ mod tests {
     use axum::{Json, http::StatusCode, routing::MethodRouter};
 
     use super::*;
+    use crate::server::stalled_server::{SilentListener, finishes};
 
     /// A discovery endpoint and key set served on its own local port.
     struct FakeProvider {
@@ -627,44 +613,6 @@ mod tests {
         }
     }
 
-    /// Accepts connections and keeps them open without ever replying.
-    struct SilentListener {
-        /// `127.0.0.1:<port>`
-        address: String,
-        connections: Arc<AtomicUsize>,
-    }
-
-    impl SilentListener {
-        async fn start() -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind silent listener");
-            let address = listener.local_addr().expect("silent listener address").to_string();
-            let connections = Arc::new(AtomicUsize::new(0));
-            let counter = connections.clone();
-            tokio::spawn(async move {
-                let mut open = Vec::new();
-                loop {
-                    let (stream, _) = listener.accept().await.expect("accept connection");
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    open.push(stream);
-                }
-            });
-
-            Self { address, connections }
-        }
-
-        /// A cell configured to discover from this listener.
-        fn cell(&self) -> OidcClientCell {
-            OidcClientCell {
-                discovery_timeout: SHORT_TIMEOUT,
-                ..OidcClientCell::new(config_for(&format!("http://{}", self.address)), "http://localhost:8080".to_string())
-            }
-        }
-
-        fn connections(&self) -> usize {
-            self.connections.load(Ordering::SeqCst)
-        }
-    }
-
     /// A limit for requests that are expected to stall.
     const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -677,9 +625,12 @@ mod tests {
         }
     }
 
-    /// Fails the test, rather than hanging it, if `future` never finishes.
-    async fn finishes<F: Future>(future: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(5), future).await.expect("finishes within 5 seconds")
+    /// A cell configured to discover from `listener`.
+    fn cell_for(listener: &SilentListener) -> OidcClientCell {
+        OidcClientCell {
+            discovery_timeout: SHORT_TIMEOUT,
+            ..OidcClientCell::new(config_for(&format!("http://{}", listener.address)), "http://localhost:8080".to_string())
+        }
     }
 
     // ─── discover_provider ───────────────────────────────────────────────────
@@ -750,7 +701,7 @@ mod tests {
     async fn ensure_client_records_a_failure_when_the_provider_never_answers() {
         finishes(async {
             let provider = SilentListener::start().await;
-            let cell = provider.cell();
+            let cell = cell_for(&provider);
 
             assert!(cell.ensure_client().await.is_none());
 
@@ -764,7 +715,7 @@ mod tests {
     async fn concurrent_callers_share_one_stalled_discovery() {
         finishes(async {
             let provider = SilentListener::start().await;
-            let cell = provider.cell();
+            let cell = cell_for(&provider);
 
             let clients = <[_; 5]>::from(tokio::join!(
                 cell.ensure_client(),
@@ -784,7 +735,7 @@ mod tests {
     async fn a_call_straight_after_a_timeout_does_not_reconnect() {
         finishes(async {
             let provider = SilentListener::start().await;
-            let cell = provider.cell();
+            let cell = cell_for(&provider);
             assert!(cell.ensure_client().await.is_none());
 
             assert!(cell.ensure_client().await.is_none());
