@@ -18,19 +18,21 @@ async fn main() -> anyhow::Result<()> {
     use anyhow::Context;
     use bookboss::{
         commands::{CommandLine, Commands},
-        config::Config,
+        config::{Config, load_metadata},
         logging::init_logging,
     };
 
     let cli: CommandLine = clap::Parser::parse();
-    let config = Config::load().context("Cannot load configuration")?;
-
     match cli.command {
         Commands::DumpBook { file } => cmd_dump_book(file).await,
         Commands::OpenLibrary { isbn } => cmd_open_library(isbn).await,
-        Commands::Hardcover { isbn } => cmd_hardcover(isbn, config).await,
+        Commands::Hardcover { isbn } => {
+            let metadata = load_metadata().context("Cannot load configuration")?;
+            cmd_hardcover(isbn, metadata).await
+        }
         Commands::Grpc { host, port, command } => cmd_grpc(host, port, command).await,
         Commands::Server => {
+            let config = Config::load().context("Cannot load configuration")?;
             init_logging()?;
             cmd_server(config).await
         }
@@ -104,7 +106,7 @@ async fn cmd_open_library(isbn: String) -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "server")]
-async fn cmd_hardcover(isbn: String, config: bookboss::config::Config) -> anyhow::Result<()> {
+async fn cmd_hardcover(isbn: String, config: bb_metadata::MetadataConfig) -> anyhow::Result<()> {
     use bb_core::{
         book::IdentifierType,
         metadata::MetadataProvider,
@@ -112,7 +114,7 @@ async fn cmd_hardcover(isbn: String, config: bookboss::config::Config) -> anyhow
     };
     use bb_metadata::HardcoverAdapter;
 
-    let Some(token) = config.metadata.hardcover_api_token else {
+    let Some(token) = config.hardcover_api_token else {
         anyhow::bail!("hardcover_api_token is not configured (set BOOKBOSS__METADATA__HARDCOVER_API_TOKEN)");
     };
 
