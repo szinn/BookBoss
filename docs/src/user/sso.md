@@ -99,7 +99,10 @@ the login page.
 
 - Confirm all three of `DISCOVERY_URL`, `CLIENT_ID`, and `CLIENT_SECRET` are set in the BookBoss
   environment. The button only renders when all three are present.
-- Check the BookBoss logs at startup — discovery failures are logged with the full error chain.
+- Check the BookBoss logs — discovery first runs when the login page is opened (or SSO login
+  starts) after a restart, and is retried at most every 30 seconds after a failure. Failures are
+  logged with the full error chain. A provider taking over 5 seconds counts as a failure and
+  hides the button.
 
 **SSO login fails with "login failed"**
 
@@ -115,6 +118,6 @@ the login page.
 
 **Discovery or token exchange errors**
 
-- BookBoss surfaces the full error chain on the login page when SSO callback fails. The logs
-  include INFO breadcrumbs for each step of the OIDC flow — discovery, token exchange, claim
+- The login page shows only a generic failure; the full error chain is in the log. The logs
+  also include INFO breadcrumbs for each step of an SSO login — callback, token exchange, claim
   validation — to help pinpoint where the failure occurred.

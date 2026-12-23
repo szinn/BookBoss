@@ -41,6 +41,33 @@ use crate::OidcConfig;
 /// code flow round-trips are typically a few seconds; 5 minutes is generous.
 const STATE_ENTRY_TTL: Duration = Duration::from_mins(5);
 
+/// Limit on connecting to the provider, including DNS and TLS.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Limit on a whole request to the provider, from connecting to the end of the
+/// response body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limit on all of discovery, including its retry and the key fetch. Login page
+/// loads wait for discovery, so this is shorter than its requests' limits
+/// combined.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Builds the HTTP client for requests to the provider.
+fn oidc_http_client(connect_timeout: Duration, request_timeout: Duration) -> Result<openidconnect::reqwest::Client, openidconnect::reqwest::Error> {
+    let builder = openidconnect::reqwest::ClientBuilder::new()
+        .redirect(openidconnect::reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout);
+
+    // Tests only talk to local servers, which a proxy from the environment
+    // would make unreachable.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+
+    builder.build()
+}
+
 /// Walks an error's source chain and concatenates each layer's `Display`.
 /// `openidconnect`'s and `reqwest`'s errors expose useful detail (DNS,
 /// TLS, connection refused, etc.) only in their source chain — the
@@ -119,7 +146,9 @@ impl OidcClient {
     ///
     /// `base_url` is the BookBoss frontend base URL (from
     /// `FrontendConfig::base_url`); used to construct the redirect URI.
-    pub(crate) async fn new(config: &OidcConfig, base_url: &str) -> Result<Self, OidcInitError> {
+    ///
+    /// Discovery fails if it takes longer than `discovery_timeout` in total.
+    async fn new(config: &OidcConfig, base_url: &str, discovery_timeout: Duration) -> Result<Self, OidcInitError> {
         const WELL_KNOWN_SUFFIX: &str = "/.well-known/openid-configuration";
 
         // The three Option fields below are guaranteed Some by
@@ -145,12 +174,11 @@ impl OidcClient {
         let redirect =
             RedirectUrl::new(format!("{}/auth/oidc/callback", base_url.trim_end_matches('/'))).map_err(|e| OidcInitError::InvalidRedirectUrl(e.to_string()))?;
 
-        let http_client = openidconnect::reqwest::ClientBuilder::new()
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| OidcInitError::HttpClientFailed(e.to_string()))?;
+        let http_client = oidc_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).map_err(|e| OidcInitError::HttpClientFailed(e.to_string()))?;
 
-        let provider_metadata = discover_provider(issuer, &http_client).await?;
+        let provider_metadata = tokio::time::timeout(discovery_timeout, discover_provider(issuer, &http_client))
+            .await
+            .map_err(|_| OidcInitError::DiscoveryFailed(format!("timed out after {discovery_timeout:?}")))??;
 
         let client = CoreClient::from_provider_metadata(
             provider_metadata,
@@ -258,6 +286,8 @@ struct CellState {
 pub(crate) struct OidcClientCell {
     config: OidcConfig,
     base_url: String,
+    /// [`DISCOVERY_TIMEOUT`], except in tests.
+    discovery_timeout: Duration,
     state: AsyncMutex<CellState>,
 }
 
@@ -266,6 +296,7 @@ impl OidcClientCell {
         Self {
             config,
             base_url,
+            discovery_timeout: DISCOVERY_TIMEOUT,
             state: AsyncMutex::new(CellState::default()),
         }
     }
@@ -288,7 +319,7 @@ impl OidcClientCell {
             return None;
         }
 
-        match OidcClient::new(&self.config, &self.base_url).await {
+        match OidcClient::new(&self.config, &self.base_url, self.discovery_timeout).await {
             Ok(client) => {
                 let client = Arc::new(client);
                 state.client = Some(client.clone());
@@ -390,10 +421,7 @@ async fn callback_handler(
     };
 
     // ── Build HTTP client for token exchange ──────────────────────────────
-    let http_client = match openidconnect::reqwest::ClientBuilder::new()
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
-        .build()
-    {
+    let http_client = match oidc_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "OIDC callback: failed to build HTTP client");
@@ -523,7 +551,7 @@ fn failure_redirect() -> axum::response::Response {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::{Json, http::StatusCode};
+    use axum::{Json, http::StatusCode, routing::MethodRouter};
 
     use super::*;
 
@@ -532,12 +560,18 @@ mod tests {
         /// `http://127.0.0.1:<port>`, without a trailing slash.
         base: String,
         discovery_requests: Arc<AtomicUsize>,
+        key_requests: Arc<AtomicUsize>,
     }
 
     impl FakeProvider {
         /// `issuer_path` is appended to the base URL to form the issuer in the
         /// discovery document. The statuses are those of the two endpoints.
         async fn start(issuer_path: &str, discovery_status: StatusCode, keys_status: StatusCode) -> Self {
+            let keys = get(move || async move { (keys_status, Json(serde_json::json!({ "keys": [] }))) });
+            Self::start_with_keys(issuer_path, discovery_status, keys).await
+        }
+
+        async fn start_with_keys(issuer_path: &str, discovery_status: StatusCode, keys: MethodRouter) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
             let base = format!("http://{}", listener.local_addr().expect("test server address"));
             let document = serde_json::json!({
@@ -550,6 +584,12 @@ mod tests {
             });
             let discovery_requests = Arc::new(AtomicUsize::new(0));
             let counter = discovery_requests.clone();
+            let key_requests = Arc::new(AtomicUsize::new(0));
+            let key_counter = key_requests.clone();
+            let keys = keys.layer(axum::middleware::map_request(move |request: axum::extract::Request| {
+                key_counter.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(request)
+            }));
             let router = Router::new()
                 .route(
                     "/.well-known/openid-configuration",
@@ -558,10 +598,14 @@ mod tests {
                         (discovery_status, Json(document))
                     }),
                 )
-                .route("/keys", get(move || async move { (keys_status, Json(serde_json::json!({ "keys": [] }))) }));
+                .route("/keys", keys);
             tokio::spawn(async move { axum::serve(listener, router).await.expect("serve test provider") });
 
-            Self { base, discovery_requests }
+            Self {
+                base,
+                discovery_requests,
+                key_requests,
+            }
         }
 
         async fn healthy(issuer_path: &str) -> Self {
@@ -570,13 +614,72 @@ mod tests {
 
         async fn discover(&self, configured_path: &str) -> Result<CoreProviderMetadata, OidcInitError> {
             let issuer = IssuerUrl::new(format!("{}{configured_path}", self.base)).expect("issuer URL");
-            let http_client = openidconnect::reqwest::Client::new();
+            let http_client = oidc_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).expect("HTTP client");
             discover_provider(issuer, &http_client).await
         }
 
         fn discovery_requests(&self) -> usize {
             self.discovery_requests.load(Ordering::SeqCst)
         }
+
+        fn key_requests(&self) -> usize {
+            self.key_requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Accepts connections and keeps them open without ever replying.
+    struct SilentListener {
+        /// `127.0.0.1:<port>`
+        address: String,
+        connections: Arc<AtomicUsize>,
+    }
+
+    impl SilentListener {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind silent listener");
+            let address = listener.local_addr().expect("silent listener address").to_string();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let counter = connections.clone();
+            tokio::spawn(async move {
+                let mut open = Vec::new();
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept connection");
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    open.push(stream);
+                }
+            });
+
+            Self { address, connections }
+        }
+
+        /// A cell configured to discover from this listener.
+        fn cell(&self) -> OidcClientCell {
+            OidcClientCell {
+                discovery_timeout: SHORT_TIMEOUT,
+                ..OidcClientCell::new(config_for(&format!("http://{}", self.address)), "http://localhost:8080".to_string())
+            }
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A limit for requests that are expected to stall.
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
+
+    fn config_for(provider_base: &str) -> OidcConfig {
+        OidcConfig {
+            discovery_url: Some(format!("{provider_base}/.well-known/openid-configuration")),
+            client_id: Some("bookboss".to_string()),
+            client_secret: Some("secret".to_string()),
+            button_label: None,
+        }
+    }
+
+    /// Fails the test, rather than hanging it, if `future` never finishes.
+    async fn finishes<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), future).await.expect("finishes within 5 seconds")
     }
 
     // ─── discover_provider ───────────────────────────────────────────────────
@@ -640,6 +743,106 @@ mod tests {
         let retry_failure = format!("retry with issuer `{base}/`: Server returned invalid response: HTTP status code 500");
         assert!(message.contains(&retry_failure), "{message}");
     }
+
+    // ─── Timeouts ────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn ensure_client_records_a_failure_when_the_provider_never_answers() {
+        finishes(async {
+            let provider = SilentListener::start().await;
+            let cell = provider.cell();
+
+            assert!(cell.ensure_client().await.is_none());
+
+            assert!(cell.state.lock().await.failed_since.is_some());
+            assert_eq!(provider.connections(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_stalled_discovery() {
+        finishes(async {
+            let provider = SilentListener::start().await;
+            let cell = provider.cell();
+
+            let clients = <[_; 5]>::from(tokio::join!(
+                cell.ensure_client(),
+                cell.ensure_client(),
+                cell.ensure_client(),
+                cell.ensure_client(),
+                cell.ensure_client(),
+            ));
+
+            assert!(clients.iter().all(Option::is_none));
+            assert_eq!(provider.connections(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_call_straight_after_a_timeout_does_not_reconnect() {
+        finishes(async {
+            let provider = SilentListener::start().await;
+            let cell = provider.cell();
+            assert!(cell.ensure_client().await.is_none());
+
+            assert!(cell.ensure_client().await.is_none());
+
+            assert_eq!(provider.connections(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_covers_the_slash_retry_and_key_fetch() {
+        finishes(async {
+            let provider = FakeProvider::start_with_keys("/", StatusCode::OK, get(std::future::pending::<StatusCode>)).await;
+            // Leaves plenty of time to reach the key fetch.
+            let timeout = Duration::from_secs(1);
+
+            let result = OidcClient::new(&config_for(&provider.base), "http://localhost:8080", timeout).await;
+
+            let message = result.err().expect("discovery fails").to_string();
+            assert_eq!(message, "OIDC discovery failed: timed out after 1s");
+            assert_eq!(provider.discovery_requests(), 2);
+            assert_eq!(provider.key_requests(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn http_client_limits_the_whole_request() {
+        finishes(async {
+            let provider = SilentListener::start().await;
+            let http_client = oidc_http_client(REQUEST_TIMEOUT, SHORT_TIMEOUT).expect("HTTP client");
+
+            let error = http_client.get(format!("http://{}", provider.address)).send().await.expect_err("request fails");
+
+            assert!(error.is_timeout(), "{error:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn http_client_limits_connecting() {
+        finishes(async {
+            let provider = SilentListener::start().await;
+            let http_client = oidc_http_client(SHORT_TIMEOUT, REQUEST_TIMEOUT).expect("HTTP client");
+
+            // The TLS handshake is part of connecting, and never completes.
+            let error = http_client
+                .get(format!("https://{}", provider.address))
+                .send()
+                .await
+                .expect_err("request fails");
+
+            assert!(error.is_timeout() && error.is_connect(), "{error:?}");
+        })
+        .await;
+    }
+
+    // ─── OidcClientCell ──────────────────────────────────────────────────────
 
     #[test]
     fn should_attempt_with_no_prior_failure() {
