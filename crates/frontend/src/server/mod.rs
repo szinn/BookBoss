@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderName, Request},
 };
 use axum_session::{SessionConfig, SessionLayer, SessionStore};
-use axum_session_auth::{AuthConfig, AuthSessionLayer};
+use axum_session_auth::AuthSessionLayer;
 use bb_core::{CoreServices, user::UserId};
 use dioxus::server::DioxusRouterExt;
 use time::Duration;
@@ -58,7 +58,6 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         let core_services = self.core_services.clone();
         let backend_pool = BackendSessionPool::new(core_services.clone());
         let session_config = SessionConfig::default().with_lifetime(DEFAULT_EXPIRATION_DURATION);
-        let auth_config = AuthConfig::<UserId>::default().with_session_id(session_pool::SESSION_USER_ID_KEY);
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
         let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_config).await?;
@@ -82,7 +81,9 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
             }))
             .layer(PropagateRequestIdLayer::new(x_request_id))
             .layer(SessionLayer::new(session_store))
-            .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(backend_pool)).with_config(auth_config));
+            .layer(
+                AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(backend_pool)).with_config(session_pool::auth_config()),
+            );
 
         let frontend_config = Arc::new(self.config.clone());
         let kobo = kobo::kobo_router(&self.config.base_url, core_services.clone());

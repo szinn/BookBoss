@@ -1,7 +1,13 @@
 //! Test-only app that drives the real server functions through the real session
 //! layers.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     Extension, Router,
@@ -12,18 +18,18 @@ use axum::{
     routing::get,
 };
 use axum_session::{SessionConfig, SessionLayer, SessionStore};
-use axum_session_auth::{AuthConfig, AuthSessionLayer};
+use axum_session_auth::AuthSessionLayer;
 use bb_core::{
     CoreServices, Error, RepositoryError,
     auth::{AuthService, ForcedPasswordChange, NewSession, OidcLoginOutcome, Session},
     types::{Capability, EmailAddress},
-    user::{NewUser, OidcIdentity, User, UserId, UserToken},
+    user::{NewUser, OidcIdentity, User, UserId, UserService, UserToken},
 };
 use dioxus::server::DioxusRouterExt;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
-use crate::server::{AuthSession, AuthUser, BackendSessionPool, session_pool::SESSION_USER_ID_KEY};
+use crate::server::{AuthSession, AuthUser, BackendSessionPool, session_pool::auth_config};
 
 /// What `Browser::whoami` returns when nobody is signed in.
 pub(crate) const ANONYMOUS: &str = "";
@@ -48,17 +54,27 @@ impl TestApp {
     pub(crate) const PASSWORD: &str = "Passw0rd!";
 
     pub(crate) async fn new() -> Self {
-        Self::with_auth_service(|auth_service| auth_service).await
+        Self::with_services(|_| {}).await
     }
 
     /// An app where `AuthService::delete_by_user_id` always fails. Password
     /// changes delete sessions in their own transaction first, so only the
     /// cleanup after that is affected.
     pub(crate) async fn with_failing_session_cleanup() -> Self {
-        Self::with_auth_service(|auth_service| Arc::new(FailingSessionCleanup(auth_service))).await
+        Self::with_services(|services| services.auth_service = Arc::new(FailingSessionCleanup(services.auth_service.clone()))).await
     }
 
-    async fn with_auth_service(wrap: impl FnOnce(Arc<dyn AuthService>) -> Arc<dyn AuthService>) -> Self {
+    /// An app where the next `UserService::find_by_id` after `fail_next` is set
+    /// fails.
+    pub(crate) async fn with_failing_user_lookup(fail_next: Arc<AtomicBool>) -> Self {
+        Self::with_services(|services| {
+            let inner = services.user_service.clone();
+            services.user_service = Arc::new(FailingUserLookup { inner, fail_next });
+        })
+        .await
+    }
+
+    async fn with_services(wrap: impl FnOnce(&mut CoreServices)) -> Self {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let repository_service = bb_database::create_repository_service(db).await.unwrap();
         let external = bb_core::test_support::default_external_services_builder()
@@ -67,15 +83,13 @@ impl TestApp {
             .unwrap();
         let mut services = bb_core::create_services(external, "test-encryption-secret").unwrap();
         let core_services = Arc::get_mut(&mut services).expect("services are not shared yet");
-        core_services.auth_service = wrap(core_services.auth_service.clone());
+        wrap(core_services);
         let pool = BackendSessionPool::new(services.clone());
         // Save on every response, rather than only on some, so that any
         // session left in memory is certain to come back.
         let config = SessionConfig::default().with_always_save(true);
         let store = SessionStore::new(Some(pool.clone()), config).await.unwrap();
         let gate = Arc::new(Gate::default());
-
-        let auth_config = AuthConfig::default().with_session_id(SESSION_USER_ID_KEY);
 
         let router = Router::new()
             .register_server_functions()
@@ -85,7 +99,7 @@ impl TestApp {
             .with_state(dioxus_server::FullstackState::headless())
             .layer(Extension(services.clone()))
             .layer(Extension(gate.clone()))
-            .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config))
+            .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config()))
             .layer(SessionLayer::new(store.clone()));
 
         Self { router, store, services, gate }
@@ -182,6 +196,55 @@ impl AuthService for FailingSessionCleanup {
 
     async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error> {
         self.0.resolve_oidc_login(identity, email).await
+    }
+}
+
+/// Passes everything on to the real service, except that `find_by_id` fails
+/// once each time `fail_next` is set.
+struct FailingUserLookup {
+    inner: Arc<dyn UserService>,
+    fail_next: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl UserService for FailingUserLookup {
+    async fn add_user(&self, user: NewUser) -> Result<User, Error> {
+        self.inner.add_user(user).await
+    }
+
+    async fn update_user(&self, user: User) -> Result<User, Error> {
+        self.inner.update_user(user).await
+    }
+
+    async fn update_user_and_end_sessions(&self, user: User) -> Result<Vec<String>, Error> {
+        self.inner.update_user_and_end_sessions(user).await
+    }
+
+    async fn list_users(&self, start_id: Option<UserId>, page_size: Option<u64>) -> Result<Vec<User>, Error> {
+        self.inner.list_users(start_id, page_size).await
+    }
+
+    async fn delete_user(&self, id: UserId) -> Result<User, Error> {
+        self.inner.delete_user(id).await
+    }
+
+    async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())));
+        }
+        self.inner.find_by_id(id).await
+    }
+
+    async fn find_by_token(&self, token: UserToken) -> Result<Option<User>, Error> {
+        self.inner.find_by_token(token).await
+    }
+
+    async fn find_by_username(&self, username: &str) -> Result<Option<User>, Error> {
+        self.inner.find_by_username(username).await
+    }
+
+    async fn clear_oidc_identity(&self, id: UserId) -> Result<Vec<String>, Error> {
+        self.inner.clear_oidc_identity(id).await
     }
 }
 

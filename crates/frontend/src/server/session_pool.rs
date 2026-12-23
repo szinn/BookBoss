@@ -1,7 +1,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use axum_session::{DatabaseError, DatabasePool};
-use axum_session_auth::HasPermission;
+use axum_session_auth::{AuthConfig, HasPermission};
 use bb_core::{CoreServices, auth::NewSession, types::Capability, user::UserId};
 use chrono::DateTime;
 
@@ -24,9 +24,18 @@ impl Debug for BackendSessionPool {
     }
 }
 
-/// Key under which `axum_session_auth` keeps the logged-in user's ID. Must be
-/// set on the `AuthConfig`, so that `session_user_id` finds it.
-pub(crate) const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
+/// Key under which `axum_session_auth` keeps the logged-in user's ID. Set on
+/// the `AuthConfig` by `auth_config`, so that `session_user_id` finds it.
+const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
+
+/// The `AuthSessionLayer` configuration.
+///
+/// The user cache is off: it would keep a signed-in user's permissions for six
+/// hours, renewed by every request, so that a demoted or deleted user kept
+/// their old access while active. It would remember a failed lookup too.
+pub(crate) fn auth_config() -> AuthConfig<UserId> {
+    AuthConfig::default().with_session_id(SESSION_USER_ID_KEY).set_cache(false)
+}
 
 /// Reads the logged-in user's ID from serialized session data. Returns `None`
 /// for anonymous sessions and for data that cannot be read.
@@ -133,7 +142,82 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use axum::http::{Method, StatusCode};
+    use bb_core::{types::Capability, user::User};
+    use serde_json::json;
+
     use super::session_user_id;
+    use crate::server::test_app::{ANONYMOUS, Browser, TestApp};
+
+    /// Calls the admin user-list server function.
+    async fn list_users(browser: &mut Browser, app: &TestApp) -> (StatusCode, String) {
+        browser.call(app, Method::POST, "/api/v1/admin/users/list", &json!({})).await
+    }
+
+    async fn set_capabilities(app: &TestApp, user: &User, capabilities: &[Capability]) {
+        let mut user = app.find_user(user.id).await;
+        user.capabilities = capabilities.iter().copied().collect();
+        app.services.user_service.update_user(user).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn demoted_admin_is_refused_but_still_signed_in() {
+        let app = TestApp::new().await;
+        let admin = app.add_linked_user("admin", &[Capability::Admin]).await;
+        let mut browser = app.sign_in(&admin).await;
+        let (status, body) = list_users(&mut browser, &app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        set_capabilities(&app, &admin, &[]).await;
+
+        let (status, body) = list_users(&mut browser, &app).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Insufficient permissions"), "{body}");
+        assert_eq!(browser.whoami(&app).await, "admin");
+    }
+
+    #[tokio::test]
+    async fn promoted_user_is_allowed() {
+        let app = TestApp::new().await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let mut browser = app.sign_in(&bob).await;
+        let (status, body) = list_users(&mut browser, &app).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+
+        set_capabilities(&app, &bob, &[Capability::Admin]).await;
+
+        let (status, body) = list_users(&mut browser, &app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn user_whose_row_is_gone_is_anonymous() {
+        let app = TestApp::new().await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let mut browser = app.sign_in(&bob).await;
+
+        app.services.user_service.delete_user(bob.id).await.unwrap();
+
+        assert_eq!(browser.whoami(&app).await, ANONYMOUS);
+    }
+
+    #[tokio::test]
+    async fn failed_user_lookup_is_not_remembered() {
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let app = TestApp::with_failing_user_lookup(fail_next.clone()).await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let mut browser = app.sign_in(&bob).await;
+
+        fail_next.store(true, Ordering::SeqCst);
+
+        assert_eq!(browser.whoami(&app).await, ANONYMOUS);
+        assert_eq!(browser.whoami(&app).await, "bob");
+    }
 
     #[test]
     fn session_user_id_reads_signed_in_user() {
