@@ -262,8 +262,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    /// Adds a super admin, who can use every kind of [`OwnChange`]: only super
-    /// admins can save the Edit User form for an admin, even for themselves.
+    /// Adds a super admin, who can use every kind of [`OwnChange`].
     async fn add_pending_super_admin(app: &TestApp) -> User {
         let mut user = app.add_linked_user("alice", &[Capability::SuperAdmin]).await;
         user.change_password_on_login = true;

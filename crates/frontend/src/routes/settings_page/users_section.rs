@@ -4,7 +4,8 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::{AuthSession, end_sessions_after_password_change, end_user_sessions},
+    crate::server::{AuthSession, AuthUser, end_sessions_after_password_change, end_user_sessions},
+    bb_core::user::User,
     std::sync::Arc,
 };
 
@@ -178,6 +179,8 @@ pub(crate) async fn assign_user_libraries(
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
+    check_can_manage(&actor, &user)?;
+
     // Optionally create a personal library first. Capture its token so we can
     // include it in the desired assignment set and make it the default.
     let new_personal_token: Option<String> = if create_personal_library {
@@ -260,6 +263,8 @@ async fn admin_rename_personal_library(user_token: String, new_name: String) -> 
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
+    check_can_manage(&actor, &user)?;
+
     let lib = core_services
         .library_service
         .find_personal_library_for_user(user.id)
@@ -290,6 +295,8 @@ async fn admin_delete_personal_library(user_token: String) -> Result<(), ServerF
         .await
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
+
+    check_can_manage(&actor, &user)?;
 
     let lib = core_services
         .library_service
@@ -337,6 +344,22 @@ pub(crate) async fn list_users_admin() -> Result<Vec<UserAdminRow>, ServerFnErro
             }
         })
         .collect())
+}
+
+/// Checks that the actor, an Admin or Super Admin, may change the target user.
+/// Only a Super Admin may change another Admin or Super Admin.
+#[cfg(feature = "server")]
+fn check_can_manage(actor: &AuthUser, target: &User) -> Result<(), ServerFnError> {
+    if actor.permissions.contains("SuperAdmin") || target.id == actor.id() {
+        return Ok(());
+    }
+    if target.capabilities.contains(&Capability::SuperAdmin) {
+        return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
+    }
+    if target.capabilities.contains(&Capability::Admin) {
+        return Err(ServerFnError::new("Only Super Admin can edit an Admin user"));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "server")]
@@ -431,9 +454,7 @@ pub(crate) async fn admin_update_user(
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
-    if user.capabilities.contains(&Capability::SuperAdmin) && !actor.permissions.contains("SuperAdmin") {
-        return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
-    }
+    check_can_manage(&actor, &user)?;
 
     let new_caps: HashSet<Capability> = parse_capabilities(&capabilities)?;
 
@@ -443,8 +464,12 @@ pub(crate) async fn admin_update_user(
     if user.capabilities.contains(&Capability::SuperAdmin) && !new_caps.contains(&Capability::SuperAdmin) {
         return Err(ServerFnError::new("Cannot remove Super Admin role"));
     }
-    if new_caps.contains(&Capability::Admin) && !actor.permissions.contains("SuperAdmin") {
-        return Err(ServerFnError::new("Only Super Admin can assign Admin role"));
+    if !actor.permissions.contains("SuperAdmin") {
+        match (user.capabilities.contains(&Capability::Admin), new_caps.contains(&Capability::Admin)) {
+            (false, true) => return Err(ServerFnError::new("Only Super Admin can assign Admin role")),
+            (true, false) => return Err(ServerFnError::new("Only Super Admin can remove Admin role")),
+            _ => {}
+        }
     }
 
     let full_name = full_name.trim().to_string();
@@ -496,9 +521,7 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<bool, ServerFn
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
-    if user.capabilities.contains(&Capability::SuperAdmin) && !actor.permissions.contains("SuperAdmin") {
-        return Err(ServerFnError::new("Only Super Admin can edit a Super Admin user"));
-    }
+    check_can_manage(&actor, &user)?;
 
     let is_self = user.id == actor.id();
     let mut session_ids = core_services.user_service.clear_oidc_identity(user.id).await.map_err(to_server_err)?;
@@ -536,10 +559,6 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         return Err(ServerFnError::new("Insufficient permissions"));
     }
 
-    if bb_core::user::UserToken::new(actor.id()).to_string() == token {
-        return Err(ServerFnError::new("You cannot delete your own account"));
-    }
-
     let user_token: UserToken = token.parse().map_err(|_| ServerFnError::new("Invalid user token"))?;
 
     let user = core_services
@@ -549,8 +568,15 @@ pub(crate) async fn admin_delete_user(token: String) -> Result<(), ServerFnError
         .map_err(to_server_err)?
         .ok_or_else(|| ServerFnError::new("User not found"))?;
 
+    // Two different strings can parse to the same token, so compare IDs.
+    if user.id == actor.id() {
+        return Err(ServerFnError::new("You cannot delete your own account"));
+    }
     if user.capabilities.contains(&Capability::SuperAdmin) {
         return Err(ServerFnError::new("Cannot delete the Super Admin user"));
+    }
+    if user.capabilities.contains(&Capability::Admin) && !actor.permissions.contains("SuperAdmin") {
+        return Err(ServerFnError::new("Only Super Admin can delete an Admin user"));
     }
 
     let session_ids = core_services.user_service.delete_user(user.id).await.map_err(to_server_err)?;
@@ -1632,5 +1658,266 @@ fn UserModal(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use bb_core::{
+        token::{Alphabet, TokenAlphabet},
+        types::Capability,
+        user::{User, UserToken},
+    };
+    use serde_json::{Value, json};
+
+    use crate::server::test_app::{Browser, TestApp};
+
+    const NEW_PASSWORD: &str = "Brand-New-Pass1!";
+
+    const EDIT_ADMIN: &str = "Only Super Admin can edit an Admin user";
+    const EDIT_SUPER_ADMIN: &str = "Only Super Admin can edit a Super Admin user";
+
+    /// An action in the Users screen on another user.
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        /// Saves the Edit User form, keeping the target's role.
+        Rename,
+        /// Demotes the target and sets a password known to the caller.
+        TakeOver,
+        ClearSso,
+        AssignLibraries,
+        RenameLibrary,
+        DeleteLibrary,
+        Delete,
+    }
+
+    /// In an order where each still works after the ones before it.
+    const ACTIONS: [Action; 7] = [
+        Action::Rename,
+        Action::ClearSso,
+        Action::RenameLibrary,
+        Action::DeleteLibrary,
+        Action::AssignLibraries,
+        Action::TakeOver,
+        Action::Delete,
+    ];
+
+    impl Action {
+        async fn call(self, browser: &mut Browser, app: &TestApp, target: &User) -> (StatusCode, String) {
+            let token = target.token.to_string();
+            let (path, args) = match self {
+                Self::Rename => return save(browser, app, target, None, &role_of(target)).await,
+                Self::TakeOver => return save(browser, app, target, Some(NEW_PASSWORD), &[]).await,
+                Self::ClearSso => ("clear-sso", json!({ "token": token })),
+                Self::AssignLibraries => (
+                    "assign-libraries",
+                    json!({
+                        "user_token": token,
+                        "library_tokens": Vec::<String>::new(),
+                        "default_library_token": "",
+                        "create_personal_library": true,
+                        "personal_library_name": "New Library",
+                    }),
+                ),
+                Self::RenameLibrary => ("rename-personal-library", json!({ "user_token": token, "new_name": "Renamed" })),
+                Self::DeleteLibrary => ("delete-personal-library", json!({ "user_token": token })),
+                Self::Delete => ("delete", json!({ "token": token })),
+            };
+            post(browser, app, path, &args).await
+        }
+    }
+
+    async fn post(browser: &mut Browser, app: &TestApp, path: &str, args: &Value) -> (StatusCode, String) {
+        browser.call(app, Method::POST, &format!("/api/v1/admin/users/{path}"), args).await
+    }
+
+    fn role_of(user: &User) -> Vec<&'static str> {
+        user.capabilities.iter().map(Capability::as_str).collect()
+    }
+
+    /// Saves the Edit User form with a new name.
+    async fn save(browser: &mut Browser, app: &TestApp, target: &User, password: Option<&str>, capabilities: &[&str]) -> (StatusCode, String) {
+        let args = json!({
+            "token": target.token.to_string(),
+            "full_name": "New Name",
+            "email": target.email_address.to_string(),
+            "password": password,
+            "capabilities": capabilities,
+        });
+        post(browser, app, "update", &args).await
+    }
+
+    fn assert_refused((status, body): (StatusCode, String), message: &str, context: &str) {
+        assert_ne!(status, StatusCode::OK, "{context}: {body}");
+        assert!(body.contains(message), "{context}: {body}");
+    }
+
+    /// Adds a user with an SSO link and a personal library.
+    async fn add_user(app: &TestApp, username: &str, capabilities: &[Capability]) -> User {
+        let user = app.add_linked_user(username, capabilities).await;
+        app.services
+            .library_service
+            .create_personal_library_for_user(user.id, format!("{username}'s Library"))
+            .await
+            .unwrap();
+        app.find_user(user.id).await
+    }
+
+    /// Everything the actions change.
+    async fn state_of(app: &TestApp, user: &User) -> String {
+        let user = app.find_user(user.id).await;
+        let mut libraries: Vec<String> = app
+            .services
+            .library_service
+            .libraries_for_user(user.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| format!("{} {}", l.token, l.name))
+            .collect();
+        libraries.sort();
+        let default_library = app.services.library_service.get_default_library_token(user.id).await.unwrap();
+        let (version, name, password, linked) = (user.version, &user.full_name, &user.password_hash, user.oidc_identity.is_some());
+        format!("{version} {name} {password} {:?} {linked} {libraries:?} {default_library}", user.capabilities)
+    }
+
+    async fn assert_admin_cannot_act_on(role: Capability, edit_message: &str, delete_message: &str) {
+        let app = TestApp::new().await;
+        let admin = add_user(&app, "admin", &[Capability::Admin]).await;
+        let target = add_user(&app, "target", &[role]).await;
+        let mut admin_browser = app.sign_in(&admin).await;
+        let mut target_browser = app.sign_in(&target).await;
+        let before = state_of(&app, &target).await;
+
+        for action in ACTIONS {
+            let message = if matches!(action, Action::Delete) { delete_message } else { edit_message };
+            assert_refused(action.call(&mut admin_browser, &app, &target).await, message, &format!("{action:?}"));
+
+            assert_eq!(state_of(&app, &target).await, before, "{action:?}");
+            assert_eq!(target_browser.whoami(&app).await, "target", "{action:?}");
+        }
+    }
+
+    async fn assert_can_act_on(actor_role: Capability, target_capabilities: &[Capability]) {
+        let app = TestApp::new().await;
+        let actor = add_user(&app, "actor", &[actor_role]).await;
+        let target = add_user(&app, "target", target_capabilities).await;
+        let mut browser = app.sign_in(&actor).await;
+
+        for action in ACTIONS {
+            let before = state_of(&app, &target).await;
+
+            let (status, body) = action.call(&mut browser, &app, &target).await;
+
+            assert_eq!(status, StatusCode::OK, "{action:?}: {body}");
+            if !matches!(action, Action::Delete) {
+                assert_ne!(state_of(&app, &target).await, before, "{action:?}");
+            }
+        }
+        assert!(app.services.user_service.find_by_id(target.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_act_on_another_admin() {
+        assert_admin_cannot_act_on(Capability::Admin, EDIT_ADMIN, "Only Super Admin can delete an Admin user").await;
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_act_on_a_super_admin() {
+        assert_admin_cannot_act_on(Capability::SuperAdmin, EDIT_SUPER_ADMIN, "Cannot delete the Super Admin user").await;
+    }
+
+    #[tokio::test]
+    async fn super_admin_can_act_on_an_admin() {
+        assert_can_act_on(Capability::SuperAdmin, &[Capability::Admin]).await;
+    }
+
+    #[tokio::test]
+    async fn admin_can_act_on_a_user() {
+        assert_can_act_on(Capability::Admin, &[Capability::EditBook]).await;
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_make_a_user_an_admin() {
+        let app = TestApp::new().await;
+        let admin = add_user(&app, "admin", &[Capability::Admin]).await;
+        let bob = add_user(&app, "bob", &[]).await;
+        let mut browser = app.sign_in(&admin).await;
+
+        assert_refused(
+            save(&mut browser, &app, &bob, None, &["Admin"]).await,
+            "Only Super Admin can assign Admin role",
+            "promote",
+        );
+
+        assert!(app.find_user(bob.id).await.capabilities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_can_edit_their_own_account_and_keeps_their_role() {
+        let app = TestApp::new().await;
+        let admin = add_user(&app, "admin", &[Capability::Admin]).await;
+        let mut browser = app.sign_in(&admin).await;
+
+        for password in [None, Some(NEW_PASSWORD)] {
+            let (status, body) = save(&mut browser, &app, &admin, password, &["Admin"]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        for action in [Action::RenameLibrary, Action::DeleteLibrary, Action::AssignLibraries, Action::ClearSso] {
+            let (status, body) = action.call(&mut browser, &app, &admin).await;
+            assert_eq!(status, StatusCode::OK, "{action:?}: {body}");
+        }
+
+        let saved = app.find_user(admin.id).await;
+        assert_eq!(saved.full_name, "New Name");
+        assert!(saved.check_password(NEW_PASSWORD));
+        assert_eq!(saved.capabilities, admin.capabilities);
+        assert!(saved.oidc_identity.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_demote_themselves() {
+        let app = TestApp::new().await;
+        let admin = add_user(&app, "admin", &[Capability::Admin]).await;
+        let mut browser = app.sign_in(&admin).await;
+        let before = state_of(&app, &admin).await;
+
+        assert_refused(
+            save(&mut browser, &app, &admin, None, &[]).await,
+            "Only Super Admin can remove Admin role",
+            "demote",
+        );
+
+        assert_eq!(state_of(&app, &admin).await, before);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_delete_themselves_with_another_spelling_of_their_token() {
+        let app = TestApp::new().await;
+        let admin = add_user(&app, "admin", &[Capability::Admin]).await;
+        let mut browser = app.sign_in(&admin).await;
+        let token = other_spelling(admin.token);
+
+        assert_refused(
+            post(&mut browser, &app, "delete", &json!({ "token": token })).await,
+            "You cannot delete your own account",
+            "delete",
+        );
+
+        assert_eq!(browser.whoami(&app).await, "admin");
+    }
+
+    /// The other string that parses to the same token. The 13 characters hold
+    /// 65 bits, and parsing drops the top one.
+    fn other_spelling(token: UserToken) -> String {
+        let canonical = token.to_string();
+        let (prefix, encoded) = canonical.split_once('_').unwrap();
+        let alphabet = TokenAlphabet::ALPHABET;
+        let first = alphabet.iter().position(|b| *b == encoded.as_bytes()[0]).unwrap();
+        let other = format!("{prefix}_{}{}", char::from(alphabet[first ^ 16]), &encoded[1..]);
+        assert_ne!(other, canonical);
+        assert_eq!(other.parse::<UserToken>().unwrap(), token);
+        other
     }
 }
