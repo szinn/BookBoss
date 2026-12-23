@@ -31,7 +31,14 @@ impl Authentication<Self, UserId, BackendSessionPool> for AuthUser {
         let Some(pool) = pool else {
             return Ok(Self::default());
         };
-        let user = pool.core_services.user_service.find_by_id(userid).await?;
+        // `axum_session_auth` drops the error and treats the request as
+        // anonymous.
+        let user = pool
+            .core_services
+            .user_service
+            .find_by_id(userid)
+            .await
+            .inspect_err(|error| tracing::warn!(user_id = userid, %error, "Failed to load the signed-in user"))?;
         match user {
             Some(user) => Ok(Self {
                 id: userid,
