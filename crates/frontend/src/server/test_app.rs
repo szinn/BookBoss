@@ -1,0 +1,178 @@
+//! Test-only app that drives the real server functions through the real session
+//! layers.
+
+use std::{collections::HashSet, sync::Arc};
+
+use axum::{
+    Extension, Router,
+    body::Body,
+    extract::Path,
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+    routing::get,
+};
+use axum_session::{SessionConfig, SessionLayer, SessionStore};
+use axum_session_auth::{AuthConfig, AuthSessionLayer};
+use bb_core::{
+    CoreServices,
+    types::{Capability, EmailAddress},
+    user::{NewUser, OidcIdentity, User, UserId, UserToken},
+};
+use dioxus::server::DioxusRouterExt;
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+use crate::server::{AuthSession, AuthUser, BackendSessionPool, session_pool::SESSION_USER_ID_KEY};
+
+/// What `Browser::whoami` returns when nobody is signed in.
+pub(crate) const ANONYMOUS: &str = "";
+
+/// Lets a test hold a request open inside its handler.
+#[derive(Default)]
+pub(crate) struct Gate {
+    pub(crate) entered: Notify,
+    pub(crate) release: Notify,
+}
+
+/// The real server functions and session layers over in-memory SQLite.
+pub(crate) struct TestApp {
+    router: Router,
+    pub(crate) store: SessionStore<BackendSessionPool>,
+    pub(crate) services: Arc<CoreServices>,
+    pub(crate) gate: Arc<Gate>,
+}
+
+impl TestApp {
+    pub(crate) async fn new() -> Self {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let repository_service = bb_database::create_repository_service(db).await.unwrap();
+        let external = bb_core::test_support::default_external_services_builder()
+            .repository_service(repository_service)
+            .build()
+            .unwrap();
+        let services = bb_core::create_services(external, "test-encryption-secret").unwrap();
+        let pool = BackendSessionPool::new(services.clone());
+        // Save on every response, rather than only on some, so that any
+        // session left in memory is certain to come back.
+        let config = SessionConfig::default().with_always_save(true);
+        let store = SessionStore::new(Some(pool.clone()), config).await.unwrap();
+        let gate = Arc::new(Gate::default());
+
+        let auth_config = AuthConfig::default().with_session_id(SESSION_USER_ID_KEY);
+
+        let router = Router::new()
+            .register_server_functions()
+            .route("/test/login/{id}", get(login))
+            .route("/test/whoami", get(whoami))
+            .route("/test/held", get(held))
+            .with_state(dioxus_server::FullstackState::headless())
+            .layer(Extension(services.clone()))
+            .layer(Extension(gate.clone()))
+            .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config))
+            .layer(SessionLayer::new(store.clone()));
+
+        Self { router, store, services, gate }
+    }
+
+    /// Adds a user who is linked to an SSO identity.
+    pub(crate) async fn add_linked_user(&self, username: &str, capabilities: &[Capability]) -> User {
+        let email = format!("{username}@example.com");
+        let capabilities: HashSet<Capability> = capabilities.iter().copied().collect();
+        let user = NewUser::new(username, "Passw0rd!", &email, capabilities, username, false).unwrap();
+        let user = self.services.user_service.add_user(user).await.unwrap();
+        let identity = OidcIdentity {
+            issuer: "https://idp.example.com".to_owned(),
+            subject: username.to_owned(),
+        };
+        let email = EmailAddress::new(email).unwrap();
+        self.services.auth_service.resolve_oidc_login(identity, Some(email)).await.unwrap();
+        self.find_user(user.id).await
+    }
+
+    /// Adds a user who must change their password when they next log in.
+    pub(crate) async fn add_pending_user(&self, username: &str, temporary_password: &str) -> User {
+        let email = format!("{username}@example.com");
+        let user = NewUser::new(username, temporary_password, &email, HashSet::new(), username, true).unwrap();
+        self.services.user_service.add_user(user).await.unwrap()
+    }
+
+    pub(crate) async fn find_user(&self, id: UserId) -> User {
+        self.services.user_service.find_by_id(id).await.unwrap().unwrap()
+    }
+
+    /// Logs in from a new browser, and makes a further request so that the
+    /// signed-in session is loaded in memory.
+    pub(crate) async fn sign_in(&self, user: &User) -> Browser {
+        let mut browser = Browser::default();
+        browser.get(self, &format!("/test/login/{}", user.id)).await;
+        assert_eq!(browser.whoami(self).await, user.username);
+        browser
+    }
+
+    pub(crate) async fn session_ids(&self) -> Vec<String> {
+        self.services.auth_service.get_ids().await.unwrap()
+    }
+}
+
+async fn login(Extension(auth_session): Extension<AuthSession>, Path(id): Path<UserId>) {
+    auth_session.login_user(id);
+}
+
+async fn whoami(Extension(auth_session): Extension<AuthSession>) -> String {
+    auth_session.current_user.map(|u| u.username).unwrap_or_default()
+}
+
+async fn held(Extension(gate): Extension<Arc<Gate>>) {
+    gate.entered.notify_one();
+    gate.release.notified().await;
+}
+
+/// A client that keeps its cookies between requests.
+#[derive(Clone, Default)]
+pub(crate) struct Browser {
+    cookies: Vec<(String, String)>,
+}
+
+impl Browser {
+    /// Sends a request that must succeed, and returns the response body.
+    async fn send(&mut self, app: &TestApp, request: axum::http::request::Builder, body: Body) -> String {
+        let (status, body) = self.try_send(app, request, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    async fn try_send(&mut self, app: &TestApp, request: axum::http::request::Builder, body: Body) -> (StatusCode, String) {
+        let cookies: Vec<String> = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+        let request: Request<Body> = request.header(header::COOKIE, cookies.join("; ")).body(body).unwrap();
+        let response: Response = app.router.clone().oneshot(request).await.unwrap();
+        for cookie in response.headers().get_all(header::SET_COOKIE) {
+            let (name, value) = cookie.to_str().unwrap().split(';').next().unwrap().split_once('=').unwrap();
+            self.cookies.retain(|(n, _)| n != name);
+            self.cookies.push((name.to_owned(), value.to_owned()));
+        }
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    pub(crate) async fn get(&mut self, app: &TestApp, path: &str) -> String {
+        self.send(app, Request::get(path), Body::empty()).await
+    }
+
+    pub(crate) async fn whoami(&mut self, app: &TestApp) -> String {
+        self.get(app, "/test/whoami").await
+    }
+
+    /// Calls a server function with a JSON body.
+    pub(crate) async fn call(&mut self, app: &TestApp, method: Method, path: &str, args: &serde_json::Value) -> (StatusCode, String) {
+        let request = Request::builder().method(method).uri(path).header(header::CONTENT_TYPE, "application/json");
+        self.try_send(app, request, Body::from(args.to_string())).await
+    }
+
+    /// Calls the `admin_clear_user_sso` server function.
+    pub(crate) async fn clear_sso(&mut self, app: &TestApp, target: &User) -> bool {
+        let request = Request::post("/api/v1/admin/users/clear-sso").header(header::CONTENT_TYPE, "application/json");
+        let body = format!(r#"{{"token":"{}"}}"#, UserToken::new(target.id));
+        self.send(app, request, Body::from(body)).await.parse().unwrap()
+    }
+}

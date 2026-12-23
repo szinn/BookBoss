@@ -29,6 +29,8 @@ pub(crate) mod koreader;
 pub(crate) mod oidc;
 pub(crate) mod opds;
 pub(crate) mod session_pool;
+#[cfg(test)]
+pub(crate) mod test_app;
 pub(crate) mod user_sessions;
 
 pub(crate) use oidc::OidcClientCell;
