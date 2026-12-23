@@ -41,8 +41,8 @@ impl std::fmt::Debug for TemporaryCredentials {
 use {
     crate::password::validate_password_strength,
     crate::routes::server_helpers::to_server_err,
-    crate::server::AuthSession,
     crate::server::OidcClientCell,
+    crate::server::{AuthSession, end_sessions_after_password_change},
     bb_core::{CoreServices, auth::ForcedPasswordChange},
 };
 
@@ -112,8 +112,8 @@ pub(crate) async fn change_password_and_login(username: String, current_password
         .await
         .map_err(to_server_err)?
     {
-        ForcedPasswordChange::Changed { user, .. } => {
-            auth_session.login_user(user.id);
+        ForcedPasswordChange::Changed { user, ended_session_ids } => {
+            end_sessions_after_password_change(&auth_session, core_services.auth_service.as_ref(), user.id, &ended_session_ids, true).await;
             Ok(())
         }
         ForcedPasswordChange::Unchanged => Err(ServerFnError::new("New password must be different from your current password.")),

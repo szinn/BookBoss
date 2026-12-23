@@ -14,7 +14,8 @@ use axum::{
 use axum_session::{SessionConfig, SessionLayer, SessionStore};
 use axum_session_auth::{AuthConfig, AuthSessionLayer};
 use bb_core::{
-    CoreServices,
+    CoreServices, Error, RepositoryError,
+    auth::{AuthService, ForcedPasswordChange, NewSession, OidcLoginOutcome, Session},
     types::{Capability, EmailAddress},
     user::{NewUser, OidcIdentity, User, UserId, UserToken},
 };
@@ -43,14 +44,30 @@ pub(crate) struct TestApp {
 }
 
 impl TestApp {
+    /// The password of users added with `add_linked_user`.
+    pub(crate) const PASSWORD: &str = "Passw0rd!";
+
     pub(crate) async fn new() -> Self {
+        Self::with_auth_service(|auth_service| auth_service).await
+    }
+
+    /// An app where `AuthService::delete_by_user_id` always fails. Password
+    /// changes delete sessions in their own transaction first, so only the
+    /// cleanup after that is affected.
+    pub(crate) async fn with_failing_session_cleanup() -> Self {
+        Self::with_auth_service(|auth_service| Arc::new(FailingSessionCleanup(auth_service))).await
+    }
+
+    async fn with_auth_service(wrap: impl FnOnce(Arc<dyn AuthService>) -> Arc<dyn AuthService>) -> Self {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let repository_service = bb_database::create_repository_service(db).await.unwrap();
         let external = bb_core::test_support::default_external_services_builder()
             .repository_service(repository_service)
             .build()
             .unwrap();
-        let services = bb_core::create_services(external, "test-encryption-secret").unwrap();
+        let mut services = bb_core::create_services(external, "test-encryption-secret").unwrap();
+        let core_services = Arc::get_mut(&mut services).expect("services are not shared yet");
+        core_services.auth_service = wrap(core_services.auth_service.clone());
         let pool = BackendSessionPool::new(services.clone());
         // Save on every response, rather than only on some, so that any
         // session left in memory is certain to come back.
@@ -78,7 +95,7 @@ impl TestApp {
     pub(crate) async fn add_linked_user(&self, username: &str, capabilities: &[Capability]) -> User {
         let email = format!("{username}@example.com");
         let capabilities: HashSet<Capability> = capabilities.iter().copied().collect();
-        let user = NewUser::new(username, "Passw0rd!", &email, capabilities, username, false).unwrap();
+        let user = NewUser::new(username, Self::PASSWORD, &email, capabilities, username, false).unwrap();
         let user = self.services.user_service.add_user(user).await.unwrap();
         let identity = OidcIdentity {
             issuer: "https://idp.example.com".to_owned(),
@@ -111,6 +128,60 @@ impl TestApp {
 
     pub(crate) async fn session_ids(&self) -> Vec<String> {
         self.services.auth_service.get_ids().await.unwrap()
+    }
+}
+
+/// Passes everything on to the real service, except `delete_by_user_id`.
+struct FailingSessionCleanup(Arc<dyn AuthService>);
+
+#[async_trait::async_trait]
+impl AuthService for FailingSessionCleanup {
+    async fn count(&self) -> Result<i64, Error> {
+        self.0.count().await
+    }
+
+    async fn store(&self, session: NewSession) -> Result<Session, Error> {
+        self.0.store(session).await
+    }
+
+    async fn load(&self, id: &str) -> Result<Option<Session>, Error> {
+        self.0.load(id).await
+    }
+
+    async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
+        self.0.delete_by_id(id).await
+    }
+
+    async fn exists(&self, id: &str) -> Result<bool, Error> {
+        self.0.exists(id).await
+    }
+
+    async fn delete_by_expiry(&self) -> Result<Vec<String>, Error> {
+        self.0.delete_by_expiry().await
+    }
+
+    async fn delete_by_user_id(&self, _user_id: UserId) -> Result<Vec<String>, Error> {
+        Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())))
+    }
+
+    async fn delete_all(&self) -> Result<(), Error> {
+        self.0.delete_all().await
+    }
+
+    async fn get_ids(&self) -> Result<Vec<String>, Error> {
+        self.0.get_ids().await
+    }
+
+    async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error> {
+        self.0.is_valid_login(username, password).await
+    }
+
+    async fn complete_forced_password_change(&self, username: &str, current_password: &str, new_password: &str) -> Result<ForcedPasswordChange, Error> {
+        self.0.complete_forced_password_change(username, current_password, new_password).await
+    }
+
+    async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error> {
+        self.0.resolve_oidc_login(identity, email).await
     }
 }
 

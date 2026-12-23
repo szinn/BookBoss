@@ -35,7 +35,7 @@ pub(crate) mod user_sessions;
 
 pub(crate) use oidc::OidcClientCell;
 pub(crate) use session_pool::{AuthSession, BackendSessionPool};
-pub(crate) use user_sessions::end_user_sessions;
+pub(crate) use user_sessions::{end_sessions_after_password_change, end_user_sessions};
 
 pub(crate) mod auth_user;
 

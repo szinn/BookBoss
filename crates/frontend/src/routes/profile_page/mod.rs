@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 use {
     crate::FrontendConfig,
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::AuthSession,
+    crate::server::{AuthSession, end_sessions_after_password_change},
     bb_core::{
         CoreServices,
         device::{DeviceToken, OnRemovalAction},
@@ -213,14 +213,17 @@ async fn change_password(current: String, new_password: String) -> Result<(), Se
 
     let new_hash = User::encrypt_password(&new_password).map_err(to_server_err)?;
 
-    core_services
+    let session_ids = core_services
         .user_service
-        .update_user(User {
+        .update_user_and_end_sessions(User {
             password_hash: new_hash,
+            // Reusing a temporary password doesn't count as changing it.
+            change_password_on_login: existing.change_password_on_login && new_password == current,
             ..existing
         })
         .await
         .map_err(to_server_err)?;
+    end_sessions_after_password_change(&auth_session, core_services.auth_service.as_ref(), user_id, &session_ids, true).await;
 
     Ok(())
 }

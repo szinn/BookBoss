@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
     crate::routes::server_helpers::{authenticated_user, to_server_err},
-    crate::server::{AuthSession, end_user_sessions},
+    crate::server::{AuthSession, end_sessions_after_password_change, end_user_sessions},
     std::sync::Arc,
 };
 
@@ -457,14 +457,16 @@ pub(crate) async fn admin_update_user(
     user.capabilities = new_caps;
 
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        let user_id = user.id;
+        let is_self = user_id == actor.id();
+        // Reusing a temporary password doesn't count as changing it.
+        user.change_password_on_login = !is_self || (user.change_password_on_login && user.check_password(&pw));
         user.password_hash = bb_core::user::User::encrypt_password(pw).map_err(to_server_err)?;
-        let is_self = bb_core::user::UserToken::new(actor.id()).to_string() == token;
-        if !is_self {
-            user.change_password_on_login = true;
-        }
+        let session_ids = core_services.user_service.update_user_and_end_sessions(user).await.map_err(to_server_err)?;
+        end_sessions_after_password_change(&auth_session, core_services.auth_service.as_ref(), user_id, &session_ids, is_self).await;
+    } else {
+        core_services.user_service.update_user(user).await.map_err(to_server_err)?;
     }
-
-    core_services.user_service.update_user(user).await.map_err(to_server_err)?;
 
     Ok(())
 }
@@ -506,9 +508,15 @@ pub(crate) async fn admin_clear_user_sso(token: String) -> Result<bool, ServerFn
         // Evict the current session too, or this response would save it again.
         session_ids.push(auth_session.session.get_session_id());
     }
-    end_user_sessions(auth_session.session.get_store(), core_services.auth_service.as_ref(), user.id, &session_ids)
-        .await
-        .map_err(to_server_err)?;
+    end_user_sessions(
+        auth_session.session.get_store(),
+        core_services.auth_service.as_ref(),
+        user.id,
+        &session_ids,
+        None,
+    )
+    .await
+    .map_err(to_server_err)?;
 
     Ok(is_self)
 }
@@ -1081,9 +1089,9 @@ fn UserModal(
                         if is_edit {
                             p { class: "text-xs text-gray-400 mb-1 dark:text-slate-500",
                                 if is_self {
-                                    "Leave blank to keep your current password."
+                                    "Leave blank to keep your current password. Setting a new one signs you out everywhere else."
                                 } else {
-                                    "Leave blank to keep current password. Setting a new password will require the user to change it on next login."
+                                    "Leave blank to keep current password. Setting a new password signs them out everywhere and requires them to change it on next login."
                                 }
                             }
                         }
