@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.42](https://github.com/szinn/BookBoss/compare/v0.8.41..v0.8.42) - 2026-12-23
+
+### Features
+
+- _(core)_ End sessions when a password changes - ([463353b](https://github.com/szinn/BookBoss/commit/463353b035e7911883abaa4e5c0d0435a9c1508c))
+- _(database)_ Record who owns each session - ([30b353f](https://github.com/szinn/BookBoss/commit/30b353fa4f3ee25060380848ba40739aec7ec8c5))
+
+### Bug Fixes
+
+- _(api)_ Make the gRPC status client connect, time out and explain failures - ([ec1d53e](https://github.com/szinn/BookBoss/commit/ec1d53e0715ba71da1ca691526fd97bbf763224c))
+- _(bookboss)_ Load only the config each command needs - ([b71ce5b](https://github.com/szinn/BookBoss/commit/b71ce5ba31b8899bd04e635d7d9a99b4ab506328))
+- _(core)_ Delete a user's sessions with the user - ([54358b4](https://github.com/szinn/BookBoss/commit/54358b46e0c4172467822fe32daa788c93001668))
+- _(core)_ Delete a user's sessions when their SSO link is cleared - ([533462f](https://github.com/szinn/BookBoss/commit/533462fe846eed36672e1c3a50ae1eb1507f70c6))
+- _(frontend)_ Pass an expired Kobo store token through on initialization - ([23d0f3e](https://github.com/szinn/BookBoss/commit/23d0f3ea2176fc84c6612938802f6ca74e814417))
+- _(frontend)_ Time out a stalled Kobo store - ([7c3a528](https://github.com/szinn/BookBoss/commit/7c3a528d68f57ebb5a3ae7e1987643f14eaf3684))
+- _(frontend)_ Time out stalled OIDC requests - ([85f05d9](https://github.com/szinn/BookBoss/commit/85f05d9d32061c224454dc0d78710fea23dd6c1f))
+- _(frontend)_ Retry OIDC discovery only on an issuer mismatch - ([117a078](https://github.com/szinn/BookBoss/commit/117a078464d6a8d029c85b5e9845fb1761c33f81))
+- _(frontend)_ Don't offer admin controls that would be refused - ([055c49e](https://github.com/szinn/BookBoss/commit/055c49e1fa2d0a6854af43a32b990711f4493f78))
+- _(frontend)_ Only a Super Admin can act on another Admin - ([6424494](https://github.com/szinn/BookBoss/commit/6424494734d404660640640136e1be100ebd607c))
+- _(frontend)_ Log failed user lookups - ([0b90c94](https://github.com/szinn/BookBoss/commit/0b90c9451a7534250921fd3c6485e3a304a9c7c5))
+- _(frontend)_ Sign out a user when they are deleted - ([44a5600](https://github.com/szinn/BookBoss/commit/44a5600ff4cc846e5a27e3e3ecd996ec785d95f0))
+- _(frontend)_ Check the user on every request - ([23cdaf8](https://github.com/szinn/BookBoss/commit/23cdaf81a46cd8d673a9c13cad182dff66d3e881))
+- _(frontend)_ Sign out other sessions when a password changes - ([7d1356d](https://github.com/szinn/BookBoss/commit/7d1356de412f1011d476296a714c80ac5cbbf76e))
+- _(frontend)_ Require the temporary password for a forced change - ([7169a55](https://github.com/szinn/BookBoss/commit/7169a554d391f30a867235408540f97414684503))
+- _(frontend)_ End a user's sessions when their SSO link is cleared - ([fccd8c0](https://github.com/szinn/BookBoss/commit/fccd8c0c31b34ce21e2afdb48cf576d1aac049b0))
+
+### Refactor
+
+- _(frontend)_ Share the error and stalled-server helpers - ([01b1906](https://github.com/szinn/BookBoss/commit/01b1906059f8c36a32d6f48da19fdf8d2606dfe6))
+
+### Documentation
+
+- _(opds)_ Add Lector to compatible OPDS 1.x apps ([#427](https://github.com/szinn/BookBoss/issues/427)) - ([2ea0c4f](https://github.com/szinn/BookBoss/commit/2ea0c4f777b1f339dabe404c90dca7594cb4c649))
+
 ## [0.8.41](https://github.com/szinn/BookBoss/compare/v0.8.40..v0.8.41) - 2026-12-06
 
 ### Features
