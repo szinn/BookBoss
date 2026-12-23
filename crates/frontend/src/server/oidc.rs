@@ -28,7 +28,7 @@ use axum::{
     routing::get,
 };
 use openidconnect::{
-    AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce,
+    AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, DiscoveryError, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce,
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
     core::{CoreClient, CoreProviderMetadata, CoreResponseType},
 };
@@ -150,24 +150,7 @@ impl OidcClient {
             .build()
             .map_err(|e| OidcInitError::HttpClientFailed(e.to_string()))?;
 
-        let provider_metadata = match CoreProviderMetadata::discover_async(issuer, &http_client).await {
-            Ok(m) => m,
-            Err(first_err) => {
-                // Some IdPs (notably Authentik) publish their issuer with a
-                // trailing slash that gets stripped along with the well-known
-                // suffix. Retry once with the slash toggled before giving up.
-                let alt = match issuer_str.strip_suffix('/') {
-                    Some(stripped) => stripped.to_string(),
-                    None => format!("{issuer_str}/"),
-                };
-                match IssuerUrl::new(alt) {
-                    Ok(alt_issuer) => CoreProviderMetadata::discover_async(alt_issuer, &http_client)
-                        .await
-                        .map_err(|_| OidcInitError::DiscoveryFailed(error_chain(&first_err)))?,
-                    Err(_) => return Err(OidcInitError::DiscoveryFailed(error_chain(&first_err))),
-                }
-            }
-        };
+        let provider_metadata = discover_provider(issuer, &http_client).await?;
 
         let client = CoreClient::from_provider_metadata(
             provider_metadata,
@@ -211,6 +194,37 @@ impl OidcClient {
             Some(entry)
         }
     }
+}
+
+/// Fetches the provider's metadata and signing keys.
+///
+/// The provider's issuer must match the requested one exactly, but deriving it
+/// from the discovery URL loses any trailing slash (Authentik's issuers have
+/// one). So on an issuer mismatch, discovery is retried once with the slash
+/// toggled. Either way the returned issuer is the provider's own string.
+async fn discover_provider(issuer: IssuerUrl, http_client: &openidconnect::reqwest::Client) -> Result<CoreProviderMetadata, OidcInitError> {
+    let first_error = match CoreProviderMetadata::discover_async(issuer.clone(), http_client).await {
+        Ok(metadata) => return Ok(metadata),
+        Err(e @ DiscoveryError::Validation(_)) => error_chain(&e),
+        // Both forms fetch the same URL, so only a mismatch can be fixed by
+        // retrying.
+        Err(e) => return Err(OidcInitError::DiscoveryFailed(error_chain(&e))),
+    };
+
+    let toggled = match issuer.strip_suffix('/') {
+        Some(stripped) => stripped.to_string(),
+        None => format!("{}/", issuer.as_str()),
+    };
+    let toggled = IssuerUrl::new(toggled).map_err(|e| OidcInitError::InvalidDiscoveryUrl(e.to_string()))?;
+
+    CoreProviderMetadata::discover_async(toggled.clone(), http_client).await.map_err(|e| {
+        OidcInitError::DiscoveryFailed(format!(
+            "issuer `{}`: {first_error}; retry with issuer `{}`: {}",
+            issuer.as_str(),
+            toggled.as_str(),
+            error_chain(&e)
+        ))
+    })
 }
 
 /// How long a failed discovery attempt is cached before the next request is
@@ -507,7 +521,125 @@ fn failure_redirect() -> axum::response::Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Json, http::StatusCode};
+
     use super::*;
+
+    /// A discovery endpoint and key set served on its own local port.
+    struct FakeProvider {
+        /// `http://127.0.0.1:<port>`, without a trailing slash.
+        base: String,
+        discovery_requests: Arc<AtomicUsize>,
+    }
+
+    impl FakeProvider {
+        /// `issuer_path` is appended to the base URL to form the issuer in the
+        /// discovery document. The statuses are those of the two endpoints.
+        async fn start(issuer_path: &str, discovery_status: StatusCode, keys_status: StatusCode) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+            let base = format!("http://{}", listener.local_addr().expect("test server address"));
+            let document = serde_json::json!({
+                "issuer": format!("{base}{issuer_path}"),
+                "authorization_endpoint": format!("{base}/authorize"),
+                "jwks_uri": format!("{base}/keys"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+            });
+            let discovery_requests = Arc::new(AtomicUsize::new(0));
+            let counter = discovery_requests.clone();
+            let router = Router::new()
+                .route(
+                    "/.well-known/openid-configuration",
+                    get(move || async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        (discovery_status, Json(document))
+                    }),
+                )
+                .route("/keys", get(move || async move { (keys_status, Json(serde_json::json!({ "keys": [] }))) }));
+            tokio::spawn(async move { axum::serve(listener, router).await.expect("serve test provider") });
+
+            Self { base, discovery_requests }
+        }
+
+        async fn healthy(issuer_path: &str) -> Self {
+            Self::start(issuer_path, StatusCode::OK, StatusCode::OK).await
+        }
+
+        async fn discover(&self, configured_path: &str) -> Result<CoreProviderMetadata, OidcInitError> {
+            let issuer = IssuerUrl::new(format!("{}{configured_path}", self.base)).expect("issuer URL");
+            let http_client = openidconnect::reqwest::Client::new();
+            discover_provider(issuer, &http_client).await
+        }
+
+        fn discovery_requests(&self) -> usize {
+            self.discovery_requests.load(Ordering::SeqCst)
+        }
+    }
+
+    // ─── discover_provider ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn discovery_adds_the_slash_the_provider_issuer_has() {
+        let provider = FakeProvider::healthy("/").await;
+
+        let metadata = provider.discover("").await.expect("discovery succeeds");
+
+        assert_eq!(metadata.issuer().as_str(), format!("{}/", provider.base));
+    }
+
+    #[tokio::test]
+    async fn discovery_drops_the_slash_the_provider_issuer_lacks() {
+        let provider = FakeProvider::healthy("").await;
+
+        let metadata = provider.discover("/").await.expect("discovery succeeds");
+
+        assert_eq!(metadata.issuer().as_str(), provider.base);
+    }
+
+    #[tokio::test]
+    async fn discovery_with_an_exact_issuer_makes_one_request() {
+        let provider = FakeProvider::healthy("").await;
+
+        provider.discover("").await.expect("discovery succeeds");
+
+        assert_eq!(provider.discovery_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_does_not_retry_a_server_error() {
+        let provider = FakeProvider::start("", StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK).await;
+
+        provider.discover("").await.expect_err("discovery fails");
+        assert_eq!(provider.discovery_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_both_errors_for_an_unrelated_issuer() {
+        let provider = FakeProvider::healthy("/other").await;
+        let base = &provider.base;
+
+        let message = provider.discover("").await.expect_err("discovery fails").to_string();
+
+        assert_eq!(provider.discovery_requests(), 2);
+        assert!(message.contains(&format!("(expected `{base}`)")), "{message}");
+        assert!(message.contains(&format!("(expected `{base}/`)")), "{message}");
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_the_key_fetch_failure_of_the_retry() {
+        let provider = FakeProvider::start("/", StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let base = &provider.base;
+
+        let message = provider.discover("").await.expect_err("discovery fails").to_string();
+
+        assert!(message.contains(&format!("(expected `{base}`)")), "{message}");
+        // Discovery returned 200, so the 500 is the key set's.
+        let retry_failure = format!("retry with issuer `{base}/`: Server returned invalid response: HTTP status code 500");
+        assert!(message.contains(&retry_failure), "{message}");
+    }
 
     #[test]
     fn should_attempt_with_no_prior_failure() {
