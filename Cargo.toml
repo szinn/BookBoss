@@ -125,7 +125,7 @@ tonic-prost-build = "0.14.11"
 tonic-reflection = "0.14.11"
 
 # Format utilities
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 zip = "9.10.0"
 
 # Serialization
