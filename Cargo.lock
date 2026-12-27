@@ -1170,6 +1170,7 @@ dependencies = [
  "bb-frontend",
  "bb-metadata",
  "bb-storage",
+ "chrono",
  "clap",
  "config",
  "dioxus",
