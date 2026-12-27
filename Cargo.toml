@@ -50,7 +50,7 @@ alderkit-token = "0.1.3"
 image = "0.25.10"
 
 # Memory management
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 # Async
 async-stream = "0.3.6"
