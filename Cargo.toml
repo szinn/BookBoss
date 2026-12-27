@@ -126,7 +126,7 @@ tonic-reflection = "0.14.11"
 
 # Format utilities
 quick-xml = "0.43.0"
-zip = "9.10.0"
+zip = "9.10.1"
 
 # Serialization
 serde = { version = "1.0.230", features = ["derive"] }
