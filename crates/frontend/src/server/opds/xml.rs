@@ -144,7 +144,7 @@ impl AtomFeed {
 
     /// Renders the feed as an OPDS 1.x Atom XML document.
     pub fn to_xml(&self) -> Result<String, quick_xml::Error> {
-        let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2);
+        let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), ' ', 2);
 
         writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
 
