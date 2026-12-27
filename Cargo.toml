@@ -54,7 +54,7 @@ mimalloc = "3.7.3"
 
 # Async
 async-stream = "0.3.6"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 tokio = { version = "1.55.0", default-features = false, features = ["full"] }
 tokio-graceful-shutdown = "0.20.0"
 tokio-stream = "0.1.19"
