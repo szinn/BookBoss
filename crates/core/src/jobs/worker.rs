@@ -167,7 +167,13 @@ impl IntoSubsystem<Error> for JobWorker {
                                 let result = match handled {
                                     Ok(()) => JobResult::Completed,
                                     Err(e) => {
-                                        tracing::error!(job_type, error = %e, "job handler failed");
+                                        // The rule by which the repository's `fail`
+                                        // lets a job run again.
+                                        if job.attempt < job.max_attempts {
+                                            tracing::warn!(job_type, error = %e, "job handler failed");
+                                        } else {
+                                            tracing::error!(job_type, error = %e, "job handler failed");
+                                        }
                                         JobResult::Failed { message: e.to_string() }
                                     }
                                 };
@@ -217,7 +223,7 @@ mod tests {
     use crate::{
         Error, RepositoryError,
         event::{AppEvent, create_event_service},
-        jobs::{Job, JobHandler, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository, service::MockJobService},
+        jobs::{Job, JobHandler, JobService, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository, service::MockJobService},
         repository::testing::{default_repository_service_builder, make_mock_repo},
     };
 
@@ -551,8 +557,20 @@ mod tests {
             ..claimed_job()
         };
         let next = Job { id: 2, ..claimed_job() };
-        let mut queue = VecDeque::from([crashing(1), crashing(2), crashing(3), next]);
 
+        let saves = run_queue(service, [crashing(1), crashing(2), crashing(3), next]).await;
+
+        let crash = Some("Infrastructure error: the job crashed: simulated".to_owned());
+        assert_eq!(saves, [(1, 1, crash.clone()), (1, 2, crash.clone()), (1, 3, crash), (2, 1, None)]);
+    }
+
+    /// The job's id and attempt, and the error text if it failed.
+    type SavedAttempt = (i64, i16, Option<String>);
+
+    /// Runs a worker until it has claimed every job of `queue`, and returns
+    /// what it saved. Needs paused time.
+    async fn run_queue(service: Arc<dyn JobService>, queue: impl IntoIterator<Item = Job>) -> Vec<SavedAttempt> {
+        let mut queue: VecDeque<_> = queue.into_iter().collect();
         let done = Arc::new(Notify::new());
         let saves = Arc::new(Mutex::new(vec![]));
         let mut jobs = MockJobRepository::new();
@@ -586,12 +604,29 @@ mod tests {
         );
 
         run_until_shutdown(worker, done).await;
+        saves.lock().unwrap().clone()
+    }
 
-        let crash = Some("Infrastructure error: the job crashed: simulated".to_owned());
-        assert_eq!(
-            *saves.lock().unwrap(),
-            [(1, 1, crash.clone()), (1, 2, crash.clone()), (1, 3, crash), (2, 1, None)]
-        );
+    /// The level says whether the job will run again. A panic is logged like
+    /// any other failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_attempt_is_a_warning_if_the_job_runs_again_and_an_error_if_not() {
+        type Fail = fn() -> Result<(), Error>;
+        let cases: [(Fail, &str); 2] = [
+            (|| Err(Error::Infrastructure("simulated".into())), "Infrastructure error: simulated"),
+            (|| panic!("simulated"), "Infrastructure error: the job crashed: simulated"),
+        ];
+        for (fail, message) in cases {
+            let logs = Logs::default();
+            let _guard = tracing::subscriber::set_default(logs.clone());
+            let mut service = MockJobService::new();
+            service.expect_dispatch().returning(move |_, _| Box::pin(async move { fail() }));
+
+            run_queue(Arc::new(service), [1, 2, 3].map(|attempt| Job { attempt, ..claimed_job() })).await;
+
+            let line = |level| format!("{level} job handler failed job_type=\"test_job\" error={message}");
+            assert_eq!(*logs.0.lock().unwrap(), [line("WARN"), line("WARN"), line("ERROR")]);
+        }
     }
 
     // ─── Starting and claiming ───────────────────────────────────────────────
