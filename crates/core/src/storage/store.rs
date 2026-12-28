@@ -72,8 +72,13 @@ pub trait FileStoreService: Send + Sync {
     async fn copy_to_trash(&self, token: BookToken, file_name: &str) -> Result<(), Error>;
 
     /// Copies `source` (an absolute path, typically a bookdrop file) into
-    /// `Trash/Bookdrop/`, creating the directory if needed. Overwrites any
-    /// existing file with the same name.
+    /// `Trash/Bookdrop/`, creating the directory if needed. On success the
+    /// full content of `source` is in the trash.
+    ///
+    /// Keeps the file name of `source`; if a file with other content already
+    /// has it, uses `{stem}_{hash_prefix}.{ext}` instead, with the first 8
+    /// chars of the hash of `source`, overwriting whatever has that name. Does
+    /// not copy if the content is already under either name.
     async fn copy_to_bookdrop_trash(&self, source: &Path) -> Result<(), Error>;
 
     /// Removes a file by its library-root-relative path. No-op if the file

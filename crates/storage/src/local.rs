@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
 
 use async_trait::async_trait;
 use bb_core::{
@@ -64,6 +67,40 @@ fn storage_unavailable(e: impl ToString) -> Error {
 /// missing or unmounted storage volume.
 async fn ensure_dir(path: &Path) -> Result<(), Error> {
     tokio::fs::create_dir_all(path).await.map_err(storage_unavailable)
+}
+
+/// Returns `true` if there is a file at `path` whose hash is `hash`.
+async fn has_content(path: &Path, hash: &str) -> Result<bool, Error> {
+    if !tokio::fs::try_exists(path).await.map_err(io_err)? {
+        return Ok(false);
+    }
+    Ok(hash_file(path).await.map_err(io_err)? == hash)
+}
+
+/// Picks the name under which to store a file with hash `source_hash` in `dir`:
+/// `file_name`, or `{stem}_{hash_prefix}.{ext}` if other content already has
+/// that name.
+///
+/// The flag is `true` if `file_name` already holds this content. The suffixed
+/// name is not checked.
+async fn choose_file_name(dir: &Path, file_name: &OsStr, source_hash: &str) -> Result<(OsString, bool), Error> {
+    let preferred = dir.join(file_name);
+    if !tokio::fs::try_exists(&preferred).await.map_err(io_err)? {
+        return Ok((file_name.to_owned(), false));
+    }
+    if has_content(&preferred, source_hash).await? {
+        return Ok((file_name.to_owned(), true));
+    }
+
+    let path = Path::new(file_name);
+    let mut suffixed = path.file_stem().unwrap_or(file_name).to_owned();
+    suffixed.push("_");
+    suffixed.push(&source_hash[..8.min(source_hash.len())]);
+    if let Some(ext) = path.extension() {
+        suffixed.push(".");
+        suffixed.push(ext);
+    }
+    Ok((suffixed, false))
 }
 
 /// Converts any recognized image format to JPEG, resizing to fit within
@@ -148,34 +185,12 @@ impl FileStoreService for LocalFileStore {
         let originals_dir = self.originals_dir();
         ensure_dir(&originals_dir).await?;
 
-        let preferred = originals_dir.join(original_filename);
-
-        // Check for collision with an existing file.
-        if tokio::fs::try_exists(&preferred).await.map_err(io_err)? {
-            let existing_hash = hash_file(&preferred).await.map_err(|e| io_err(e.to_string()))?;
-            if existing_hash == source_hash {
-                // Same content already stored — idempotent, nothing to do.
-                return Ok(format!("Originals/{original_filename}"));
-            }
-            // Different content: fall back to a hash-prefixed name.
-            let hash_prefix = &source_hash[..8.min(source_hash.len())];
-            let filename = {
-                let path = std::path::Path::new(original_filename);
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(original_filename);
-                let ext = path.extension().and_then(|s| s.to_str());
-                match ext {
-                    Some(e) => format!("{stem}_{hash_prefix}.{e}"),
-                    None => format!("{stem}_{hash_prefix}"),
-                }
-            };
-            let dest = originals_dir.join(&filename);
-            tokio::fs::copy(source, &dest).await.map_err(io_err)?;
-            return Ok(format!("Originals/{filename}"));
+        let (name, stored) = choose_file_name(&originals_dir, OsStr::new(original_filename), source_hash).await?;
+        let name = name.to_string_lossy();
+        if !stored {
+            tokio::fs::copy(source, originals_dir.join(&*name)).await.map_err(io_err)?;
         }
-
-        // No collision — copy to the preferred path.
-        tokio::fs::copy(source, &preferred).await.map_err(io_err)?;
-        Ok(format!("Originals/{original_filename}"))
+        Ok(format!("Originals/{name}"))
     }
 
     async fn store_book_file(&self, token: BookToken, slug: &str, format: FileFormat, source: &Path) -> Result<String, Error> {
@@ -278,8 +293,14 @@ impl FileStoreService for LocalFileStore {
         let trash_dir = self.bookdrop_trash_dir();
         ensure_dir(&trash_dir).await?;
         let file_name = source.file_name().ok_or_else(|| io_err("source path has no filename"))?;
-        let dest = trash_dir.join(file_name);
-        tokio::fs::copy(source, &dest).await.map_err(io_err)?;
+        let source_hash = hash_file(source).await.map_err(io_err)?;
+        let (name, stored) = choose_file_name(&trash_dir, file_name, &source_hash).await?;
+        let dest = trash_dir.join(name);
+        // A file under the suffixed name with other content is most likely what
+        // an interrupted copy left behind, so it is overwritten.
+        if !stored && !has_content(&dest, &source_hash).await? {
+            tokio::fs::copy(source, &dest).await.map_err(io_err)?;
+        }
         Ok(())
     }
 
@@ -533,24 +554,88 @@ mod tests {
         assert!(source.exists(), "source should still exist after copy");
     }
 
+    /// Writes `content` to `name` outside the library and copies it to the
+    /// bookdrop trash.
+    async fn trash_from_bookdrop(store: &LocalFileStore, name: &str, content: &[u8]) {
+        let source_dir = tempdir().unwrap();
+        let source = source_dir.path().join(name);
+        tokio::fs::write(&source, content).await.unwrap();
+        store.copy_to_bookdrop_trash(&source).await.unwrap();
+    }
+
+    /// Returns the name and content of every file in `Trash/Bookdrop/`, sorted
+    /// by name.
+    async fn bookdrop_trash_files(library: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries = tokio::fs::read_dir(library.join("Trash").join("Bookdrop")).await.unwrap();
+        let mut files = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let content = tokio::fs::read(entry.path()).await.unwrap();
+            files.push((entry.file_name().into_string().unwrap(), content));
+        }
+        files.sort();
+        files
+    }
+
+    fn suffixed_dune(content: &[u8]) -> String {
+        format!("dune_{}.epub", &bb_utils::hash::hash_bytes(content)[..8])
+    }
+
     #[tokio::test]
-    async fn copy_to_bookdrop_trash_overwrites_existing() {
+    async fn copy_to_bookdrop_trash_keeps_both_files_when_content_differs() {
         let dir = tempdir().unwrap();
         let store = test_store(dir.path().to_path_buf());
 
-        // Pre-populate Trash/Bookdrop with an old version
-        let trash_dir = dir.path().join("Trash").join("Bookdrop");
-        tokio::fs::create_dir_all(&trash_dir).await.unwrap();
-        tokio::fs::write(trash_dir.join("book.epub"), b"old version").await.unwrap();
+        trash_from_bookdrop(&store, "dune.epub", b"first").await;
+        trash_from_bookdrop(&store, "dune.epub", b"second").await;
 
-        let source_dir = tempdir().unwrap();
-        let source = source_dir.path().join("book.epub");
-        tokio::fs::write(&source, b"new version").await.unwrap();
+        assert_eq!(
+            bookdrop_trash_files(dir.path()).await,
+            [("dune.epub".to_owned(), b"first".to_vec()), (suffixed_dune(b"second"), b"second".to_vec())]
+        );
+    }
 
-        store.copy_to_bookdrop_trash(&source).await.unwrap();
+    #[tokio::test]
+    async fn copy_to_bookdrop_trash_adds_nothing_for_content_under_the_preferred_name() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path().to_path_buf());
 
-        let contents = tokio::fs::read(trash_dir.join("book.epub")).await.unwrap();
-        assert_eq!(contents, b"new version");
+        trash_from_bookdrop(&store, "dune.epub", b"first").await;
+        trash_from_bookdrop(&store, "dune.epub", b"first").await;
+
+        assert_eq!(bookdrop_trash_files(dir.path()).await, [("dune.epub".to_owned(), b"first".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn copy_to_bookdrop_trash_adds_nothing_for_content_under_the_suffixed_name() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path().to_path_buf());
+        trash_from_bookdrop(&store, "dune.epub", b"first").await;
+        trash_from_bookdrop(&store, "dune.epub", b"second").await;
+        // A read-only copy makes any attempt to write it again fail.
+        let suffixed = dir.path().join("Trash").join("Bookdrop").join(suffixed_dune(b"second"));
+        let mut permissions = tokio::fs::metadata(&suffixed).await.unwrap().permissions();
+        permissions.set_readonly(true);
+        tokio::fs::set_permissions(&suffixed, permissions).await.unwrap();
+
+        trash_from_bookdrop(&store, "dune.epub", b"second").await;
+
+        assert_eq!(bookdrop_trash_files(dir.path()).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn copy_to_bookdrop_trash_replaces_a_partial_file_under_the_suffixed_name() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path().to_path_buf());
+        trash_from_bookdrop(&store, "dune.epub", b"first").await;
+        let suffixed = dir.path().join("Trash").join("Bookdrop").join(suffixed_dune(b"second"));
+        tokio::fs::write(&suffixed, b"sec").await.unwrap();
+
+        trash_from_bookdrop(&store, "dune.epub", b"second").await;
+
+        assert_eq!(
+            bookdrop_trash_files(dir.path()).await,
+            [("dune.epub".to_owned(), b"first".to_vec()), (suffixed_dune(b"second"), b"second".to_vec())]
+        );
     }
 
     // ── normalize_to_jpeg helpers
