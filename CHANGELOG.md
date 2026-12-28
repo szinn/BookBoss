@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.43](https://github.com/szinn/BookBoss/compare/v0.8.42..v0.8.43) - 2026-12-28
+
+### Bug Fixes
+
+- _(bookboss)_ Keep session IDs out of the log for every RUST_LOG rule - ([48e6a1e](https://github.com/szinn/BookBoss/commit/48e6a1e2f41b35497557ae100cdb3c6196288e36))
+- _(core)_ Log a job failure that will be retried as a warning - ([0dc6301](https://github.com/szinn/BookBoss/commit/0dc6301e4f9d4cb1717dade7f3099918574b0c4f))
+- _(core)_ Count a crash in a job as a failed attempt - ([f5940b1](https://github.com/szinn/BookBoss/commit/f5940b1c2a0b8ea56d60e05c2335a7da46f61444))
+- _(core)_ Keep the job worker running after a database error - ([94e2a54](https://github.com/szinn/BookBoss/commit/94e2a54bd82d993affa1a0f9df0a42f4e234ca44))
+- _(core)_ Keep trying to save a job's result - ([833b440](https://github.com/szinn/BookBoss/commit/833b4406a0c4219a2d981d869e789694afa6a117))
+- _(core)_ Clean up expired sessions at startup - ([be841b0](https://github.com/szinn/BookBoss/commit/be841b07896e16fd079c710e3eacd13296febabc))
+- _(core)_ Refuse a session that has expired - ([653ef83](https://github.com/szinn/BookBoss/commit/653ef83e94f47bf298d434c6e72447b6a1ce5755))
+- _(frontend)_ Keep cleaning up expired sessions after an error - ([03982db](https://github.com/szinn/BookBoss/commit/03982db289417ae5977e080b8409b32f6f4c8963))
+- _(frontend)_ Pass char indent to quick-xml 0.43 writer - ([784d113](https://github.com/szinn/BookBoss/commit/784d113b24fb194c08602c03a0af80b290832a73))
+
 ## [0.8.42](https://github.com/szinn/BookBoss/compare/v0.8.41..v0.8.42) - 2026-12-23
 
 ### Features
