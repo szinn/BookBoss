@@ -17,7 +17,7 @@ use crate::{
     },
     message::{MessageSeverity, NewSystemMessage, SystemMessageService},
     repository::RepositoryService,
-    storage::FileStoreService,
+    storage::{FileStoreService, move_to_bookdrop_trash},
 };
 
 // ── Channel types
@@ -91,6 +91,10 @@ impl ScanWorker {
                         r#""{file_name}" is a {ext} file. Only EPUB files can be imported. Removed from bookdrop."#,
                         ext = ext.to_uppercase()
                     );
+                    if let Err(e) = move_to_bookdrop_trash(self.file_store.as_ref(), &path).await {
+                        tracing::warn!(path = %path.display(), error = %e, "failed to move unsupported file to trash");
+                        continue;
+                    }
                     tracing::info!(%message, "unsupported format removed from bookdrop");
                     if let Err(e) = self
                         .system_message_service
@@ -103,7 +107,6 @@ impl ScanWorker {
                     {
                         tracing::warn!(error = %e, "failed to post unsupported-format system message");
                     }
-                    self.move_to_bookdrop_trash(&path).await;
                 } else {
                     tracing::debug!(path = %path.display(), "skipping unrecognised file extension");
                 }
@@ -113,17 +116,6 @@ impl ScanWorker {
             if let Err(e) = self.process_file(&path, file_format).await {
                 tracing::warn!(path = %path.display(), error = %e, "failed to process file — skipping");
             }
-        }
-    }
-
-    /// Copies `path` to `Trash/Bookdrop/` then deletes the original.
-    /// Both steps are best-effort: failures are logged but not propagated.
-    async fn move_to_bookdrop_trash(&self, path: &Path) {
-        if let Err(e) = self.file_store.copy_to_bookdrop_trash(path).await {
-            tracing::warn!(path = %path.display(), error = %e, "failed to copy file to Trash/Bookdrop");
-        }
-        if let Err(e) = tokio::fs::remove_file(path).await {
-            tracing::warn!(path = %path.display(), error = %e, "failed to remove bookdrop file after trash copy");
         }
     }
 
@@ -141,6 +133,7 @@ impl ScanWorker {
         match status {
             FileQueueStatus::DuplicateLibraryFile { title, author } => {
                 let message = format!(r#""{file_name}" is already in your library – {author} / {title}. Moved to Trash."#);
+                move_to_bookdrop_trash(self.file_store.as_ref(), path).await?;
                 tracing::info!(%message, "duplicate bookdrop file trashed");
                 if let Err(e) = self
                     .system_message_service
@@ -153,7 +146,6 @@ impl ScanWorker {
                 {
                     tracing::warn!(error = %e, "failed to post duplicate-library system message");
                 }
-                self.move_to_bookdrop_trash(path).await;
             }
             FileQueueStatus::ActivelyProcessing => {
                 // The pipeline worker is currently processing this exact file.
@@ -163,6 +155,7 @@ impl ScanWorker {
             }
             FileQueueStatus::DuplicateIncomingQueue => {
                 let message = format!(r#""{file_name}" is already in the Incoming Review list. Moved to Trash."#);
+                move_to_bookdrop_trash(self.file_store.as_ref(), path).await?;
                 tracing::info!(%message, "duplicate bookdrop file trashed");
                 if let Err(e) = self
                     .system_message_service
@@ -175,7 +168,6 @@ impl ScanWorker {
                 {
                     tracing::warn!(error = %e, "failed to post duplicate-queue system message");
                 }
-                self.move_to_bookdrop_trash(path).await;
             }
             FileQueueStatus::Queued => {}
         }
@@ -318,13 +310,14 @@ pub(crate) fn create_bookdrop_scan_subsystem(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{path::PathBuf, sync::Arc};
 
     use tempfile::tempdir;
     use tokio::sync::mpsc;
 
     use super::{ScanCommand, ScanWorker};
     use crate::{
+        Error,
         book::FileFormat,
         format::MockFormatService,
         import::service::{FileQueueStatus, MockImportJobService},
@@ -442,6 +435,102 @@ mod tests {
         worker.process_file(&file_path, FileFormat::Epub).await.expect("process_file");
 
         assert!(!file_path.exists(), "duplicate file should have been removed from bookdrop");
+    }
+
+    // ── file that cannot be moved to trash
+    // ────────────────────────────────────
+
+    /// Returns a `MockFileStoreService` whose trash copy always fails.
+    fn failing_bookdrop_trash_copy() -> MockFileStoreService {
+        let mut store = MockFileStoreService::new();
+        store
+            .expect_copy_to_bookdrop_trash()
+            .once()
+            .returning(|_| Box::pin(async { Err(Error::StorageUnavailable("trash is read-only".into())) }));
+        store
+    }
+
+    async fn assert_untrashable_duplicate_is_kept(status: FileQueueStatus) {
+        let dir = tempdir().expect("tempdir");
+        let file_path = dir.path().join("dune.epub");
+        tokio::fs::write(&file_path, b"fake epub content").await.expect("write file");
+
+        let mut import_svc = MockImportJobService::new();
+        import_svc
+            .expect_queue_file_if_new()
+            .return_once(move |_, _, _, _| Box::pin(async { Ok(status) }));
+
+        // No add_message calls expected
+        let worker = make_worker(import_svc, failing_bookdrop_trash_copy(), MockSystemMessageService::new());
+        let result = worker.process_file(&file_path, FileFormat::Epub).await;
+
+        assert!(matches!(result, Err(Error::StorageUnavailable(_))), "unexpected result: {result:?}");
+        assert!(file_path.exists(), "file must stay in the bookdrop");
+    }
+
+    #[tokio::test]
+    async fn test_process_file_duplicate_library_file_kept_when_trash_fails() {
+        assert_untrashable_duplicate_is_kept(FileQueueStatus::DuplicateLibraryFile {
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_process_file_duplicate_incoming_queue_kept_when_trash_fails() {
+        assert_untrashable_duplicate_is_kept(FileQueueStatus::DuplicateIncomingQueue).await;
+    }
+
+    /// Returns a worker that finds one `.mobi` file, at `file_path`, when it
+    /// scans.
+    fn make_unsupported_format_worker(file_path: PathBuf, mut file_store: MockFileStoreService, msg_svc: MockSystemMessageService) -> ScanWorker {
+        file_store
+            .expect_list_files()
+            .once()
+            .return_once(move |_| Box::pin(async { Ok(vec![file_path]) }));
+
+        let mut format_svc = MockFormatService::new();
+        format_svc.expect_detect_format().returning(|_| None);
+
+        let mut worker = make_worker(MockImportJobService::new(), file_store, msg_svc);
+        worker.format_service = Arc::new(format_svc);
+        worker
+    }
+
+    #[tokio::test]
+    async fn test_scan_once_unsupported_format_moves_to_trash() {
+        let dir = tempdir().expect("tempdir");
+        let file_path = dir.path().join("dune.mobi");
+        tokio::fs::write(&file_path, b"fake mobi content").await.expect("write file");
+
+        let mut msg_svc = MockSystemMessageService::new();
+        msg_svc
+            .expect_add_message()
+            .withf(|msg| {
+                msg.severity == MessageSeverity::Warning
+                    && msg.message == r#""dune.mobi" is a MOBI file. Only EPUB files can be imported. Removed from bookdrop."#
+            })
+            .once()
+            .returning(|msg| Box::pin(async move { Ok(ok_system_message(3, msg.source_task, msg.severity, msg.message)) }));
+
+        let worker = make_unsupported_format_worker(file_path.clone(), expect_one_bookdrop_trash_copy(), msg_svc);
+        worker.scan_once().await;
+
+        assert!(!file_path.exists(), "unsupported file should have been removed from bookdrop");
+    }
+
+    #[tokio::test]
+    async fn test_scan_once_unsupported_format_kept_when_trash_fails() {
+        let dir = tempdir().expect("tempdir");
+        let file_path = dir.path().join("dune.mobi");
+        tokio::fs::write(&file_path, b"fake mobi content").await.expect("write file");
+
+        // No add_message calls expected
+        let worker = make_unsupported_format_worker(file_path.clone(), failing_bookdrop_trash_copy(), MockSystemMessageService::new());
+        worker.scan_once().await;
+
+        assert!(file_path.exists(), "file must stay in the bookdrop");
     }
 
     // ── unsupported_ebook_extension
