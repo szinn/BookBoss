@@ -36,8 +36,8 @@ pub trait ImportJobRepository: Send + Sync {
     /// Sets the job status to `Approved` and records who approved it.
     async fn approve_job(&self, transaction: &dyn Transaction, job_id: ImportJobId, reviewer_id: crate::user::UserId) -> Result<(), Error>;
 
-    /// Delete import jobs in terminal states (Approved/Rejected) older than the
-    /// cutoff. Returns the number of jobs deleted.
+    /// Delete import jobs in terminal states (Approved/Rejected/Error) that
+    /// were last updated before the cutoff. Returns the number of jobs deleted.
     async fn delete_old_terminal_jobs(&self, transaction: &dyn Transaction, cutoff: DateTime<Utc>) -> Result<u64, Error>;
 
     /// Find import jobs stuck in non-terminal states

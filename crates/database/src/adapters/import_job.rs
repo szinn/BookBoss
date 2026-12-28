@@ -259,7 +259,7 @@ impl ImportJobRepository for ImportJobRepositoryAdapter {
         let transaction = TransactionImpl::get_db_transaction(transaction)?;
 
         let result = prelude::ImportJobs::delete_many()
-            .filter(import_jobs::Column::Status.is_in([ImportStatus::Approved.as_str(), ImportStatus::Rejected.as_str()]))
+            .filter(import_jobs::Column::Status.is_in([ImportStatus::Approved.as_str(), ImportStatus::Rejected.as_str(), ImportStatus::Error.as_str()]))
             .filter(import_jobs::Column::UpdatedAt.lt(cutoff.fixed_offset()))
             .exec(transaction)
             .await
@@ -729,6 +729,22 @@ mod tests {
         assert_eq!(deleted, 0);
     }
 
+    #[tokio::test]
+    async fn test_delete_old_terminal_jobs_deletes_error_before_cutoff() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        let mut job = svc.import_job_repository().add_job(&*tx, new_job("/watch/broken.epub")).await.unwrap();
+        job.status = ImportStatus::Error;
+        svc.import_job_repository().update_job(&*tx, job).await.unwrap();
+
+        let cutoff = Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(svc.import_job_repository().delete_old_terminal_jobs(&*tx, cutoff).await.unwrap(), 0);
+
+        let cutoff = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(svc.import_job_repository().delete_old_terminal_jobs(&*tx, cutoff).await.unwrap(), 1);
+    }
+
     // ─── find_stale_non_terminal_jobs
     // ─────────────────────────────────────────
 
@@ -773,6 +789,25 @@ mod tests {
         let cutoff = Utc::now() - chrono::Duration::hours(1);
         let stale = svc.import_job_repository().find_stale_non_terminal_jobs(&*tx, cutoff).await.unwrap();
 
+        assert!(stale.is_empty());
+    }
+
+    /// The health check relies on this to queue a `Pending` import only once
+    /// per 24 hours.
+    #[tokio::test]
+    async fn test_unchanged_update_job_makes_a_stale_job_recent() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+
+        let job = svc.import_job_repository().add_job(&*tx, new_job("/watch/stale.epub")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let cutoff = Utc::now();
+
+        let updated = svc.import_job_repository().update_job(&*tx, job.clone()).await.unwrap();
+
+        assert_eq!(updated.version, job.version + 1);
+        assert!(updated.updated_at > job.updated_at);
+        let stale = svc.import_job_repository().find_stale_non_terminal_jobs(&*tx, cutoff).await.unwrap();
         assert!(stale.is_empty());
     }
 }
