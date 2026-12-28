@@ -8,6 +8,7 @@ use bb_utils::{
 use crate::{
     Error,
     book::{AuthorRole, BookStatus, FileRole, IdentifierType, MetadataSource, NewAuthor, NewBook, NewGenre, NewPublisher, NewSeries, NewTag, book_slug},
+    catch_panic::catch_panic,
     event::EventService,
     format::FormatService,
     import::{ImportJob, ImportJobId, ImportSource, ImportStatus},
@@ -161,7 +162,8 @@ impl PipelineService for PipelineServiceImpl {
         }
 
         let job_id = job.id;
-        match self.process_job_inner(job).await {
+        // A panic must also leave the import job in Error.
+        match catch_panic(self.process_job_inner(job)).await {
             Ok(job) => Ok(job),
             Err(e) => {
                 // Best-effort: reset the import job to Error so it is not left
@@ -660,10 +662,10 @@ impl PipelineServiceImpl {
         Ok(updated_job)
     }
 
-    /// Best-effort: if `process_job_inner` returned an error and the import job
-    /// is still stuck in an intermediate state, reset it to `Error` so it does
-    /// not appear as permanently in-progress. Any failure here is logged and
-    /// swallowed — the caller's original error is still returned.
+    /// Best-effort: if `process_job_inner` failed or panicked and the import
+    /// job is still stuck in an intermediate state, reset it to `Error` so it
+    /// does not appear as permanently in-progress. Any failure here is logged
+    /// and swallowed — the caller's original error is still returned.
     async fn try_mark_import_job_error(&self, job_id: ImportJobId, message: String) {
         let import_job_repo = self.repository_service.import_job_repository().clone();
         let outcome = transaction(&**self.repository_service.repository(), |tx| {
@@ -690,7 +692,82 @@ impl PipelineServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use super::{cover_min_side, image_dimensions, provider_priority};
+    use std::sync::{Arc, Mutex};
+
+    use super::{PipelineService, PipelineServiceImpl, cover_min_side, image_dimensions, provider_priority};
+    use crate::{
+        Error,
+        book::{FileFormat, repository::book::MockBookRepository},
+        event::create_event_service,
+        format::MockFormatService,
+        import::{ImportJob, ImportJobToken, ImportStatus, repository::import_job::MockImportJobRepository},
+        metadata::create_metadata_service,
+        repository::testing::default_repository_service_builder,
+        storage::MockFileStoreService,
+    };
+
+    // ── process_job ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn an_import_that_panics_ends_as_error() {
+        let now = chrono::Utc::now();
+        let job = ImportJob {
+            id: 1,
+            version: 1,
+            token: ImportJobToken::new(1),
+            file_path: "/watch/book.epub".to_owned(),
+            file_hash: "hash".to_owned(),
+            file_format: FileFormat::Epub,
+            detected_at: now,
+            status: ImportStatus::Pending,
+            candidate_book_id: None,
+            metadata_source: None,
+            error_message: None,
+            reviewed_by: None,
+            reviewed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let stored = Arc::new(Mutex::new(job.clone()));
+        let mut import_jobs = MockImportJobRepository::new();
+        let updated = stored.clone();
+        import_jobs.expect_update_job().returning(move |_, job| {
+            updated.lock().unwrap().clone_from(&job);
+            Box::pin(std::future::ready(Ok(job)))
+        });
+        let found = stored.clone();
+        import_jobs
+            .expect_find_by_id()
+            .returning(move |_, _| Box::pin(std::future::ready(Ok(Some(found.lock().unwrap().clone())))));
+        let mut books = MockBookRepository::new();
+        books.expect_find_file_by_hash().returning(|_, _| Box::pin(std::future::ready(Ok(None))));
+        let repository_service = default_repository_service_builder()
+            .import_job_repository(Arc::new(import_jobs))
+            .book_repository(Arc::new(books))
+            .build()
+            .expect("all fields provided");
+
+        let mut file_store = MockFileStoreService::new();
+        file_store.expect_source_file_exists().returning(|_| Box::pin(std::future::ready(true)));
+        let mut formats = MockFormatService::new();
+        formats.expect_extract_metadata().returning(|_| panic!("simulated"));
+
+        let pipeline = PipelineServiceImpl::new(
+            Arc::new(repository_service),
+            Arc::new(file_store),
+            Arc::new(formats),
+            create_metadata_service(),
+            create_event_service(16),
+        );
+
+        let error = pipeline.process_job(job).await.unwrap_err();
+
+        assert!(matches!(error, Error::Infrastructure(_)), "{error:?}");
+        let stored = stored.lock().unwrap();
+        assert_eq!(stored.status, ImportStatus::Error);
+        assert_eq!(stored.error_message, Some("Infrastructure error: the job crashed: simulated".to_owned()));
+    }
 
     // ── image_dimensions: PNG
     // ─────────────────────────────────────────────────

@@ -4,6 +4,7 @@ use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 
 use crate::{
     Error,
+    catch_panic::catch_panic,
     event::EventService,
     jobs::{Job, JobRepository, JobService},
     repository::{Repository, transaction},
@@ -160,7 +161,10 @@ impl IntoSubsystem<Error> for JobWorker {
                                 let job_type = job.job_type.clone();
                                 let payload = job.payload.clone();
 
-                                let result = match self.job_service.dispatch(&job_type, payload).await {
+                                // Dispatch inside the block, so that a panic
+                                // before its future exists is caught too.
+                                let handled = catch_panic(async { self.job_service.dispatch(&job_type, payload).await }).await;
+                                let result = match handled {
                                     Ok(()) => JobResult::Completed,
                                     Err(e) => {
                                         tracing::error!(job_type, error = %e, "job handler failed");
@@ -213,8 +217,8 @@ mod tests {
     use crate::{
         Error, RepositoryError,
         event::{AppEvent, create_event_service},
-        jobs::{Job, JobStatus, repository::MockJobRepository, service::MockJobService},
-        repository::testing::make_mock_repo,
+        jobs::{Job, JobHandler, JobServiceExt, JobStatus, create_job_service, repository::MockJobRepository, service::MockJobService},
+        repository::testing::{default_repository_service_builder, make_mock_repo},
     };
 
     // ─── Saving a job's result ───────────────────────────────────────────────
@@ -515,6 +519,79 @@ mod tests {
             assert_eq!(outcome.jobs_changed_events, 0);
             assert!(outcome.elapsed < Duration::from_secs(1), "{:?}", outcome.elapsed);
         }
+    }
+
+    // ─── A job that panics ───────────────────────────────────────────────────
+
+    /// Panics if its payload says so, before it returns its future.
+    struct CrashingHandler;
+
+    impl JobHandler for CrashingHandler {
+        const JOB_TYPE: &'static str = "test_job";
+        const DISPLAY_NAME: &'static str = "Crashing";
+        type Payload = serde_json::Value;
+
+        // Not an async fn, which can't panic before its future exists.
+        fn handle(&self, payload: serde_json::Value) -> impl Future<Output = Result<(), Error>> + Send {
+            assert!(payload["crash"] != true, "simulated");
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// A job that panics is a failed attempt like any other, so the repository
+    /// gives up on it at its last attempt and the queue goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_panics_fails_each_attempt_and_the_next_job_runs() {
+        let service = create_job_service(Arc::new(default_repository_service_builder().build().expect("all fields provided")));
+        service.register(CrashingHandler);
+
+        let crashing = |attempt| Job {
+            payload: serde_json::json!({ "crash": true }),
+            attempt,
+            ..claimed_job()
+        };
+        let next = Job { id: 2, ..claimed_job() };
+        let mut queue = VecDeque::from([crashing(1), crashing(2), crashing(3), next]);
+
+        let done = Arc::new(Notify::new());
+        let saves = Arc::new(Mutex::new(vec![]));
+        let mut jobs = MockJobRepository::new();
+        jobs.expect_reset_running_to_pending().returning(|_| Box::pin(std::future::ready(Ok(0))));
+        let claimed = done.clone();
+        jobs.expect_claim_next().returning(move |_| {
+            let job = queue.pop_front();
+            if job.is_none() {
+                claimed.notify_one();
+            }
+            Box::pin(std::future::ready(Ok(job)))
+        });
+        let failed = saves.clone();
+        jobs.expect_fail().returning(move |_, job, error| {
+            failed.lock().unwrap().push((job.id, job.attempt, Some(error)));
+            Box::pin(std::future::ready(Ok(Some(job))))
+        });
+        let completed = saves.clone();
+        jobs.expect_complete().returning(move |_, job| {
+            completed.lock().unwrap().push((job.id, job.attempt, None));
+            Box::pin(std::future::ready(Ok(Some(job))))
+        });
+
+        let worker = JobWorker::new(
+            service,
+            Arc::new(make_mock_repo()),
+            Arc::new(jobs),
+            Duration::from_secs(5),
+            RETRY_PAUSE,
+            create_event_service(16),
+        );
+
+        run_until_shutdown(worker, done).await;
+
+        let crash = Some("Infrastructure error: the job crashed: simulated".to_owned());
+        assert_eq!(
+            *saves.lock().unwrap(),
+            [(1, 1, crash.clone()), (1, 2, crash.clone()), (1, 3, crash), (2, 1, None)]
+        );
     }
 
     // ─── Starting and claiming ───────────────────────────────────────────────

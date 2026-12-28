@@ -865,6 +865,7 @@ dependencies = [
  "bb-utils",
  "chrono",
  "derive_builder",
+ "futures",
  "md-5",
  "mockall",
  "rand 0.10.5",

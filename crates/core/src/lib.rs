@@ -1,6 +1,7 @@
 pub mod app_setting;
 pub mod auth;
 pub mod book;
+mod catch_panic;
 pub mod collection;
 pub mod device;
 pub mod error;
