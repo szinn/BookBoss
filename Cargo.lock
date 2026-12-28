@@ -887,6 +887,7 @@ version = "0.8.43"
 dependencies = [
  "async-trait",
  "bb-core",
+ "bb-utils",
  "chrono",
  "rust_decimal",
  "sea-orm",

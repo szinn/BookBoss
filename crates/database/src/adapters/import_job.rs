@@ -4,6 +4,7 @@ use bb_core::{
     import::{ImportJob, ImportJobId, ImportJobRepository, ImportJobToken, ImportStatus, NewImportJob},
     repository::Transaction,
 };
+use bb_utils::string::storable_error;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ExprTrait, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr,
@@ -102,7 +103,7 @@ impl ImportJobRepository for ImportJobRepositoryAdapter {
         updater.file_format = Set(job.file_format.as_str().to_owned());
         updater.candidate_book_id = Set(job.candidate_book_id.map(|id| id as i64));
         updater.metadata_source = Set(job.metadata_source.as_ref().map(std::string::ToString::to_string));
-        updater.error_message = Set(job.error_message);
+        updater.error_message = Set(job.error_message.as_deref().map(storable_error));
         updater.reviewed_by = Set(job.reviewed_by.map(|id| id as i64));
         updater.reviewed_at = Set(job.reviewed_at.map(Into::into));
 
@@ -299,6 +300,7 @@ mod tests {
         repository::RepositoryService,
         user::NewUser,
     };
+    use bb_utils::string::MAX_ERROR_BYTES;
     use chrono::Utc;
     use sea_orm::Database;
 
@@ -615,6 +617,26 @@ mod tests {
         };
 
         assert!(matches!(svc.import_job_repository().update_job(&*tx, job).await, Err(Error::InvalidId(0))));
+    }
+
+    #[tokio::test]
+    async fn test_update_job_stores_a_storable_error() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let mut job = svc.import_job_repository().add_job(&*tx, new_job("/watch/dune.epub")).await.unwrap();
+
+        for (error, expected) in [
+            ("bad\0tag".to_owned(), "badtag".to_owned()),
+            ("x".repeat(70_000), "x".repeat(MAX_ERROR_BYTES)),
+            ("größer als 日".to_owned(), r"gr\u{f6}\u{df}er als \u{65e5}".to_owned()),
+        ] {
+            job.error_message = Some(error);
+            job = svc.import_job_repository().update_job(&*tx, job).await.unwrap();
+
+            assert_eq!(job.error_message.as_deref(), Some(expected.as_str()));
+            let stored = svc.import_job_repository().find_by_id(&*tx, job.id).await.unwrap().unwrap();
+            assert_eq!(stored.error_message, Some(expected));
+        }
     }
 
     // ─── reset_in_progress_to_pending ────────────────────────────────────────

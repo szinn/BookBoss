@@ -87,8 +87,8 @@ async fn fail_saves_the_result_of_a_matching_job() {
     }
 }
 
-/// Postgres rejects NUL characters, and MySQL and MariaDB more than 65,535
-/// bytes.
+/// Postgres rejects NUL characters, MySQL and MariaDB more than 65,535 bytes,
+/// and a database without full Unicode support some non-ASCII characters.
 #[tokio::test]
 async fn fail_saves_an_error_text_that_a_database_would_reject() {
     let ctx = setup().await;
@@ -99,8 +99,18 @@ async fn fail_saves_an_error_text_that_a_database_would_reject() {
     let failed = fail(&ctx.repos, job, &error).await.expect("ID and version match");
 
     let stored = failed.error_message.expect("the error is stored");
-    assert!(stored.starts_with("badtag 日"));
+    assert!(stored.starts_with(r"badtag \u{65e5}"));
     assert!(stored.len() <= 60_000, "{} bytes", stored.len());
+}
+
+#[tokio::test]
+async fn fail_stores_non_ascii_characters_as_escapes() {
+    let ctx = setup().await;
+    let job = insert_running_job(&ctx.repos).await;
+
+    let failed = fail(&ctx.repos, job, "größer als 日").await.expect("ID and version match");
+
+    assert_eq!(failed.error_message.as_deref(), Some(r"gr\u{f6}\u{df}er als \u{65e5}"));
 }
 
 #[tokio::test]

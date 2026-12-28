@@ -3,6 +3,7 @@ use bb_core::{
     jobs::{Job, JobRepository, JobStatus},
     repository::Transaction,
 };
+use bb_utils::string::storable_error;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter, QueryOrder, sea_query::Expr,
@@ -34,19 +35,6 @@ fn job_status_to_str(s: &JobStatus) -> &'static str {
         JobStatus::Completed => "completed",
         JobStatus::Failed => "failed",
     }
-}
-
-/// The most bytes of an error text that are stored.
-const MAX_ERROR_BYTES: usize = 60_000;
-
-/// Makes an error text storable in every database. It can contain text from a
-/// damaged book, and a job whose error can't be saved blocks the queue.
-/// Postgres rejects NUL characters; MySQL and MariaDB reject more than 65,535
-/// bytes.
-fn storable_error(error: &str) -> String {
-    let mut text = error.replace('\0', "");
-    text.truncate(text.floor_char_boundary(MAX_ERROR_BYTES));
-    text
 }
 
 // ── From impl
@@ -305,9 +293,9 @@ mod tests {
         jobs::{Job, JobStatus},
         repository::{RepositoryService, Transaction},
     };
+    use bb_utils::string::MAX_ERROR_BYTES;
     use sea_orm::{Database, EntityTrait, ModelTrait};
 
-    use super::{MAX_ERROR_BYTES, storable_error};
     use crate::{
         create_repository_service,
         entities::{jobs, prelude},
@@ -544,27 +532,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_storable_error_keeps_normal_text() {
-        let longest = "x".repeat(MAX_ERROR_BYTES);
-        for text in ["", "Validation error: größer\n\tals 日本", &longest] {
-            assert_eq!(storable_error(text), text);
-        }
-    }
-
-    #[test]
-    fn test_storable_error_removes_nul_characters() {
-        assert_eq!(storable_error("\0a\0\0b\0"), "ab");
-    }
-
-    #[test]
-    fn test_storable_error_cuts_long_text_at_a_character_boundary() {
-        // 3 bytes each, so 60,000 is a boundary only without the prefix.
-        let text = "日".repeat(30_000);
-        assert_eq!(storable_error(&text), "日".repeat(20_000));
-        assert_eq!(storable_error(&format!("x{text}")), format!("x{}", "日".repeat(19_999)));
-    }
-
     #[tokio::test]
     async fn test_fail_stores_a_storable_error() {
         let svc = setup().await;
@@ -578,6 +545,22 @@ mod tests {
             svc.job_repository().fail(&*tx, job.clone(), error.clone()).await.unwrap().unwrap();
 
             let expected = format!("a{}", "b".repeat(MAX_ERROR_BYTES - 1));
+            assert_eq!(stored(&*tx, job.id).await.unwrap().error_message, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fail_escapes_non_ascii_characters() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let retried = enqueue_and_claim(&svc, &*tx).await;
+        let mut exhausted = enqueue_and_claim(&svc, &*tx).await;
+        exhausted.attempt = exhausted.max_attempts;
+
+        for job in [retried, exhausted] {
+            svc.job_repository().fail(&*tx, job.clone(), "größer als 日".to_owned()).await.unwrap().unwrap();
+
+            let expected = r"gr\u{f6}\u{df}er als \u{65e5}".to_owned();
             assert_eq!(stored(&*tx, job.id).await.unwrap().error_message, Some(expected));
         }
     }

@@ -1,4 +1,9 @@
-use bb_core::{Error, book::BookStatus, import::ImportStatus};
+use bb_core::{
+    Error,
+    book::BookStatus,
+    import::{ImportJob, ImportStatus},
+    repository::RepositoryService,
+};
 
 use crate::{fixtures, setup};
 
@@ -94,6 +99,38 @@ async fn reject_job_transitions_to_rejected() {
     let rejected = ctx.services.import_job_service.reject_job(job, user.id).await.unwrap();
 
     assert_eq!(rejected.status, ImportStatus::Rejected);
+}
+
+/// Saves `error` on `job` and returns the job as read back from the database.
+async fn save_error(repos: &RepositoryService, job: ImportJob, error: &str) -> ImportJob {
+    let job = ImportJob {
+        error_message: Some(error.to_owned()),
+        ..job
+    };
+    let tx = repos.repository().begin().await.unwrap();
+    let updated = repos.import_job_repository().update_job(&*tx, job).await.unwrap();
+    tx.commit().await.unwrap();
+    fixtures::find_job_by_id(repos, updated.id).await.expect("the job exists")
+}
+
+/// Postgres rejects NUL characters, MySQL and MariaDB more than 65,535 bytes,
+/// and a database without full Unicode support some non-ASCII characters.
+#[tokio::test]
+async fn update_job_saves_an_error_text_that_a_database_would_reject() {
+    let ctx = setup().await;
+    let job = fixtures::insert_import_job(&ctx.repos, "error_hash").await;
+    let error = format!("bad\0tag {}", "日".repeat(30_000));
+    assert!(error.len() > 65_535);
+
+    let job = save_error(&ctx.repos, job, &error).await;
+
+    let stored = job.error_message.as_deref().expect("the error is stored");
+    assert!(stored.starts_with(r"badtag \u{65e5}"));
+    assert!(stored.len() <= 60_000, "{} bytes", stored.len());
+
+    let job = save_error(&ctx.repos, job, "größer als 日").await;
+
+    assert_eq!(job.error_message.as_deref(), Some(r"gr\u{f6}\u{df}er als \u{65e5}"));
 }
 
 #[tokio::test]
