@@ -1,4 +1,4 @@
-use std::panic::AssertUnwindSafe;
+use std::{any::Any, panic::AssertUnwindSafe};
 
 use futures::FutureExt;
 
@@ -13,14 +13,19 @@ use crate::Error;
 /// transaction, which rolls it back. State that a job shares with other code
 /// must stay usable if the job panics at any point.
 pub(crate) async fn catch_panic<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    AssertUnwindSafe(future).catch_unwind().await.unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("unknown cause");
-        Err(Error::Infrastructure(format!("the job crashed: {message}")))
-    })
+    AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| Err(Error::Infrastructure(format!("the job crashed: {}", panic_cause(&*panic)))))
+}
+
+/// The text of a panic, from what `catch_unwind` returned.
+pub(crate) fn panic_cause(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
 }
 
 #[cfg(test)]

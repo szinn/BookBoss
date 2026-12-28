@@ -27,6 +27,7 @@ pub mod types;
 pub mod user;
 
 use std::{
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,6 +35,7 @@ use std::{
 
 use derive_builder::Builder;
 pub use error::{Error, ErrorKind, RepositoryError};
+use futures::FutureExt;
 pub use resilience::{CheckResult, CheckedSubsystem, ResilienceWrapper};
 use tokio_graceful_shutdown::{
     ErrorAction, IntoSubsystem, SubsystemBuilder, SubsystemHandle,
@@ -44,6 +46,7 @@ use crate::{
     app_setting::{AppSettingService, AppSettingServiceImpl},
     auth::{AuthService, AuthServiceImpl},
     book::{BookService, BookServiceImpl},
+    catch_panic::panic_cause,
     collection::{CollectionService, CollectionServiceImpl},
     device::{DeviceService, service::DeviceServiceImpl},
     event::{EventService, create_event_service},
@@ -364,7 +367,8 @@ pub fn before_start(core: &Arc<CoreServices>) {
     js.register(handler);
 }
 
-/// How long the job worker waits after a database error before it tries again.
+/// How long the job worker waits after a database error before it tries again,
+/// and how long `CoreSubsystem` waits before it starts a failed worker again.
 const WORKER_RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -402,9 +406,9 @@ impl CheckedSubsystem for CoreSubsystem {
         }
 
         // ── Worker keepalive loop ────────────────────────────────────────────
-        // The worker waits out database errors itself and only returns at
-        // shutdown. A panic in it counts as a permanent error, so it is not
-        // restarted.
+        // The worker waits out database errors itself. If it fails anyway,
+        // which in practice means a panic in its own code, it is started again
+        // after a pause, so that jobs don't stop until the server is restarted.
         let core = &self.core_services;
         loop {
             let worker = JobWorker::new(
@@ -415,8 +419,16 @@ impl CheckedSubsystem for CoreSubsystem {
                 WORKER_RETRY_PAUSE,
                 core.event_service.clone(),
             );
+            // A panic is caught here, because the one that
+            // tokio-graceful-shutdown reports lacks its cause.
+            let worker = async move |subsys: &mut SubsystemHandle| {
+                AssertUnwindSafe(worker.into_subsystem()(subsys))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|panic| Err(Error::Infrastructure(format!("the job worker crashed: {}", panic_cause(&*panic)))))
+            };
             let handle = subsys.start(
-                SubsystemBuilder::new("Worker", worker.into_subsystem())
+                SubsystemBuilder::new("Worker", worker)
                     .on_failure(ErrorAction::CatchAndLocalShutdown)
                     .on_panic(ErrorAction::CatchAndLocalShutdown),
             );
@@ -432,16 +444,18 @@ impl CheckedSubsystem for CoreSubsystem {
                         break;
                     }
                     Err(join_err) => {
-                        let inner = first_subsystem_error(join_err);
-                        if inner.is_transient() {
-                            tracing::warn!("Worker exited with transient error, restarting: {inner}");
-                            // Loop — recreate and restart the worker.
-                        } else {
-                            tracing::error!("Worker exited with permanent error: {inner}");
-                            return Err(inner);
-                        }
+                        let cause = first_subsystem_error(join_err);
+                        tracing::error!("Worker failed, starting it again in {WORKER_RETRY_PAUSE:?}: {cause}");
                     }
                 }
+            }
+
+            tokio::select! {
+                () = subsys.on_shutdown_requested() => {
+                    tracing::info!("CoreSubsystem shutting down...");
+                    break;
+                }
+                () = tokio::time::sleep(WORKER_RETRY_PAUSE) => {}
             }
         }
 
@@ -454,8 +468,8 @@ impl CheckedSubsystem for CoreSubsystem {
 ///
 /// Subsystem errors are boxed as `Box<dyn Error + Send + Sync + 'static>` by
 /// the tokio-graceful-shutdown infrastructure. We attempt to downcast back to
-/// the concrete `Error` type; if that fails (e.g. a panic message), we wrap it
-/// as `Error::Infrastructure`.
+/// the concrete `Error` type; if that fails, we wrap it as
+/// `Error::Infrastructure`.
 fn first_subsystem_error(join_err: SubsystemJoinError<Box<dyn std::error::Error + Send + Sync + 'static>>) -> Error {
     let SubsystemJoinError::SubsystemsFailed(errors) = join_err;
     errors
@@ -477,4 +491,239 @@ fn first_subsystem_error(join_err: SubsystemJoinError<Box<dyn std::error::Error 
 #[must_use]
 pub fn create_core_subsystem(core_services: Arc<CoreServices>, poll_interval: Duration) -> CoreSubsystem {
     CoreSubsystem { core_services, poll_interval }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tokio::{sync::Notify, time::Instant};
+    use tokio_graceful_shutdown::Toplevel;
+
+    use super::*;
+    use crate::{
+        format::MockFormatService,
+        import::repository::import_job::MockImportJobRepository,
+        jobs::{Job, JobHandler, JobServiceExt, JobStatus, repository::MockJobRepository},
+        repository::testing::default_repository_service_builder,
+        storage::MockFileStoreService,
+    };
+
+    /// The errors logged by this crate.
+    #[derive(Clone, Default)]
+    struct Errors(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for Errors {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Errors {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("bb_core") && *metadata.level() == tracing::Level::ERROR
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct TestHandler;
+
+    impl JobHandler for TestHandler {
+        const JOB_TYPE: &'static str = "test_job";
+        const DISPLAY_NAME: &'static str = "Test";
+        type Payload = serde_json::Value;
+
+        fn handle(&self, _: serde_json::Value) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn waiting_job() -> Job {
+        let now = chrono::Utc::now();
+        Job {
+            id: 1,
+            job_type: TestHandler::JOB_TYPE.to_owned(),
+            payload: serde_json::json!({}),
+            status: JobStatus::Running,
+            priority: 0,
+            attempt: 1,
+            max_attempts: 3,
+            version: 2,
+            scheduled_at: now,
+            started_at: Some(now),
+            completed_at: None,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// What happened in a run of the core subsystem.
+    struct Run {
+        /// When each claim was made.
+        claims: Vec<Instant>,
+        completed: Vec<i64>,
+        bookdrop_starts: usize,
+        errors: Vec<String>,
+        /// How long `CoreSubsystem::run` took to return after shutdown was
+        /// requested.
+        shutdown_took: Duration,
+    }
+
+    /// Runs the core subsystem. The first `panics` claims panic, and then one
+    /// job is waiting. Shutdown is requested `shutdown_after` the first panic,
+    /// or without that once the job is completed. Needs paused time.
+    async fn run_core(panics: usize, shutdown_after: Option<Duration>) -> Run {
+        let logs = Errors::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        let panicked = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        let claims = Arc::new(Mutex::new(vec![]));
+        let completed = Arc::new(Mutex::new(vec![]));
+
+        let mut jobs = MockJobRepository::new();
+        jobs.expect_reset_running_to_pending().returning(|_| Box::pin(std::future::ready(Ok(0))));
+        let (made, first_panic) = (claims.clone(), panicked.clone());
+        let mut job = Some(waiting_job());
+        jobs.expect_claim_next().returning(move |_| {
+            let mut made = made.lock().unwrap();
+            made.push(Instant::now());
+            if made.len() <= panics {
+                first_panic.notify_one();
+                // In the future, not in this closure, so that the mock stays
+                // usable.
+                return Box::pin(async { panic!("simulated") });
+            }
+            Box::pin(std::future::ready(Ok(job.take())))
+        });
+        let (saved, finished) = (completed.clone(), done.clone());
+        jobs.expect_complete().returning(move |_, job| {
+            saved.lock().unwrap().push(job.id);
+            finished.notify_one();
+            Box::pin(std::future::ready(Ok(Some(job))))
+        });
+
+        let bookdrop_starts = Arc::new(Mutex::new(0));
+        let started = bookdrop_starts.clone();
+        let mut imports = MockImportJobRepository::new();
+        imports.expect_reset_in_progress_to_pending().returning(move |_| {
+            *started.lock().unwrap() += 1;
+            Box::pin(std::future::ready(Ok(0)))
+        });
+        imports.expect_list_by_status().returning(|_, _, _, _| Box::pin(std::future::ready(Ok(vec![]))));
+        let mut files = MockFileStoreService::new();
+        files.expect_list_files().returning(|_: &Path| Box::pin(std::future::ready(Ok(vec![]))));
+
+        let repository_service = default_repository_service_builder()
+            .job_repository(Arc::new(jobs))
+            .import_job_repository(Arc::new(imports))
+            .build()
+            .expect("all fields provided");
+        let external = ExternalServicesBuilder::default()
+            .repository_service(Arc::new(repository_service))
+            .file_store(Arc::new(files))
+            .format_service(Arc::new(MockFormatService::new()))
+            .bookdrop_path(PathBuf::from("bookdrop"))
+            .build()
+            .expect("all fields provided");
+        let core = create_services(external, "secret").expect("services");
+        core.job_service.register(TestHandler);
+        let subsystem = create_core_subsystem(core, Duration::from_secs(1));
+
+        let requested = Arc::new(Mutex::new(None));
+        let request = requested.clone();
+        let returned = Arc::new(Mutex::new(None));
+        let ended = returned.clone();
+        let toplevel = Toplevel::new(async move |s: &mut SubsystemHandle| {
+            s.start(SubsystemBuilder::new("Core", async move |s: &mut SubsystemHandle| {
+                let result = CheckedSubsystem::run(subsystem, s).await;
+                *ended.lock().unwrap() = Some(Instant::now());
+                result
+            }));
+            let stop = async {
+                match shutdown_after {
+                    Some(delay) => {
+                        panicked.notified().await;
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => done.notified().await,
+                }
+            };
+            tokio::select! {
+                () = stop => {
+                    *request.lock().unwrap() = Some(Instant::now());
+                    s.request_shutdown();
+                }
+                () = s.on_shutdown_requested() => {}
+            }
+        })
+        // Long, because the bookdrop timer can take several of its one-second
+        // rounds to notice a shutdown.
+        .handle_shutdown_requests(Duration::from_mins(1));
+
+        tokio::time::timeout(Duration::from_mins(2), toplevel)
+            .await
+            .expect("the subsystem must end")
+            .expect("the subsystem must end without an error");
+
+        let requested = requested.lock().unwrap().expect("shutdown was requested by the test");
+        let returned = returned.lock().unwrap().expect("the core subsystem returned");
+        let shutdown_took = returned - requested;
+        let claims = claims.lock().unwrap().clone();
+        let completed = completed.lock().unwrap().clone();
+        let bookdrop_starts = *bookdrop_starts.lock().unwrap();
+        let errors = logs.0.lock().unwrap().clone();
+        Run {
+            claims,
+            completed,
+            bookdrop_starts,
+            errors,
+            shutdown_took,
+        }
+    }
+
+    fn crash_line() -> String {
+        format!("Worker failed, starting it again in {WORKER_RETRY_PAUSE:?}: Infrastructure error: the job worker crashed: simulated")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_panics_is_started_again_after_a_pause() {
+        let run = run_core(2, None).await;
+
+        assert_eq!(run.completed, [1]);
+        assert!(run.claims.len() >= 3, "{}", run.claims.len());
+        for pair in run.claims[..3].windows(2) {
+            let paused = pair[1] - pair[0];
+            assert!(paused >= WORKER_RETRY_PAUSE && paused < WORKER_RETRY_PAUSE * 2, "{paused:?}");
+        }
+        assert_eq!(run.errors, [crash_line(), crash_line()]);
+        assert_eq!(run.bookdrop_starts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_the_pause_before_a_restart_at_once() {
+        let run = run_core(usize::MAX, Some(Duration::from_secs(2))).await;
+
+        assert_eq!(run.claims.len(), 1, "the worker must not be started again");
+        assert_eq!(run.errors, [crash_line()]);
+        assert!(run.shutdown_took < Duration::from_secs(1), "{:?}", run.shutdown_took);
+    }
 }
