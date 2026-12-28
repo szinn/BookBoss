@@ -114,47 +114,50 @@ impl JobRepository for JobRepositoryAdapter {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
         let now = Utc::now();
 
-        loop {
-            // SELECT the highest-priority pending job that is ready to run.
-            let candidate = prelude::Jobs::find()
-                .filter(jobs::Column::Status.eq("pending"))
-                .filter(jobs::Column::ScheduledAt.lte(now.fixed_offset()))
-                .order_by_desc(jobs::Column::Priority)
-                .order_by_asc(jobs::Column::ScheduledAt)
-                .one(db_tx)
-                .await
-                .map_err(handle_dberr)?;
+        // SELECT the highest-priority pending job that is ready to run.
+        let candidate = prelude::Jobs::find()
+            .filter(jobs::Column::Status.eq("pending"))
+            .filter(jobs::Column::ScheduledAt.lte(now.fixed_offset()))
+            .order_by_desc(jobs::Column::Priority)
+            .order_by_asc(jobs::Column::ScheduledAt)
+            .one(db_tx)
+            .await
+            .map_err(handle_dberr)?;
 
-            let Some(candidate) = candidate else { return Ok(None) };
+        let Some(candidate) = candidate else { return Ok(None) };
 
-            let candidate_id = candidate.id;
-            let candidate_version = candidate.version;
+        let candidate_id = candidate.id;
+        let candidate_version = candidate.version;
 
-            // Attempt to claim it with an optimistic-locking UPDATE.
-            let result = prelude::Jobs::update_many()
-                .col_expr(jobs::Column::Status, Expr::value("running"))
-                .col_expr(jobs::Column::Attempt, Expr::col(jobs::Column::Attempt).add(1))
-                .col_expr(jobs::Column::StartedAt, Expr::value(now.fixed_offset()))
-                .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
-                .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
-                .filter(jobs::Column::Id.eq(candidate_id))
-                .filter(jobs::Column::Version.eq(candidate_version))
-                .filter(jobs::Column::Status.eq("pending"))
-                .exec(db_tx)
-                .await
-                .map_err(handle_dberr)?;
+        // Attempt to claim it with an optimistic-locking UPDATE.
+        let result = prelude::Jobs::update_many()
+            .col_expr(jobs::Column::Status, Expr::value("running"))
+            .col_expr(jobs::Column::Attempt, Expr::col(jobs::Column::Attempt).add(1))
+            .col_expr(jobs::Column::StartedAt, Expr::value(now.fixed_offset()))
+            .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
+            .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
+            .filter(jobs::Column::Id.eq(candidate_id))
+            .filter(jobs::Column::Version.eq(candidate_version))
+            .filter(jobs::Column::Status.eq("pending"))
+            .exec(db_tx)
+            .await
+            .map_err(handle_dberr)?;
 
-            if result.rows_affected == 1 {
-                // Fetch the updated model to return accurate field values.
-                let claimed = prelude::Jobs::find_by_id(candidate_id)
-                    .one(db_tx)
-                    .await
-                    .map_err(handle_dberr)?
-                    .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
-                return Ok(Some(claimed.into()));
-            }
-            // Another worker claimed it — try the next candidate immediately.
+        if result.rows_affected == 0 {
+            // Another server won this job. Don't try again here: on MySQL and
+            // MariaDB this transaction would go on reading the job as pending,
+            // and never end. The next poll uses a new transaction.
+            return Ok(None);
         }
+
+        // Fetch the updated model to return accurate field values.
+        let claimed = prelude::Jobs::find_by_id(candidate_id)
+            .one(db_tx)
+            .await
+            .map_err(handle_dberr)?
+            .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
+
+        Ok(Some(claimed.into()))
     }
 
     async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Option<Job>, Error> {

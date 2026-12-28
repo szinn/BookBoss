@@ -21,9 +21,9 @@ pub trait JobRepository: Send + Sync {
         delay: chrono::Duration,
     ) -> Result<Job, Error>;
 
-    /// Claim the next pending job. The version-based optimistic locking loop
-    /// lives in the adapter; this returns a claimed job or `None` if the queue
-    /// is empty.
+    /// Claim the next pending job. Returns the claimed job, or `None` if no
+    /// job is due or another server claimed it first. The caller then polls
+    /// again in a new transaction.
     async fn claim_next(&self, transaction: &dyn Transaction) -> Result<Option<Job>, Error>;
 
     /// Mark a job as completed. Returns the updated job, or `None` if no row

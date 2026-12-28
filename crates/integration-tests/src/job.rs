@@ -42,6 +42,48 @@ async fn fail(repos: &RepositoryService, job: Job, error: &str) -> Option<Job> {
     result
 }
 
+/// Two servers on one database claim at the same time. SQLite allows only one
+/// writer at a time, so it can't happen there.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mariadb"))]
+#[tokio::test]
+async fn a_claim_that_another_server_won_ends() {
+    let ctx = setup().await;
+    let jobs = ctx.repos.job_repository();
+    let tx = ctx.repos.repository().begin().await.unwrap();
+    let mut ids = Vec::new();
+    for priority in [1, 0] {
+        let job = jobs
+            .enqueue_delayed(&*tx, "test_job", "payload".into(), priority, -Duration::minutes(1))
+            .await
+            .unwrap();
+        ids.push(job.id);
+    }
+    tx.commit().await.unwrap();
+
+    let first = ctx.repos.repository().begin().await.unwrap();
+    let second = ctx.repos.repository().begin().await.unwrap();
+    // On MySQL and MariaDB this read fixes what `second` sees from here on:
+    // both jobs still waiting.
+    assert_eq!(jobs.count_all_pending(&*second).await.unwrap(), 2);
+
+    let won = jobs.claim_next(&*first).await.unwrap().expect("a job is due");
+    assert_eq!(won.id, ids[0]);
+    first.commit().await.unwrap();
+
+    let lost = tokio::time::timeout(std::time::Duration::from_secs(10), jobs.claim_next(&*second))
+        .await
+        .expect("the second claim ends")
+        .unwrap();
+    second.commit().await.unwrap();
+
+    // Postgres shows `second` the commit, so it may have the other job already.
+    let next = match lost {
+        Some(job) => job,
+        None => claim(&ctx.repos).await.expect("the other job is still waiting"),
+    };
+    assert_eq!(next.id, ids[1]);
+}
+
 /// Changes the running job as the start of a second server does.
 async fn reset(repos: &RepositoryService) {
     let tx = repos.repository().begin().await.unwrap();
