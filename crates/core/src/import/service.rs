@@ -19,10 +19,13 @@ pub enum FileQueueStatus {
     Queued,
     /// The file hash matches a record already in `book_files`.
     DuplicateLibraryFile { title: String, author: String },
-    /// The file at this exact path is already being processed by the pipeline.
-    /// The scanner must NOT delete it — the pipeline worker still needs it.
+    /// An import with the same content hash isn't decided yet: it is queued,
+    /// running or waiting for a retry, or it is ready for review and has this
+    /// exact path. The scanner must NOT delete the file: the import may still
+    /// need it, or it is the import's file under a new name.
     ActivelyProcessing,
-    /// A *different* file with the same content hash is already in the queue.
+    /// An import with the same content hash, but another path, is ready for
+    /// review.
     DuplicateIncomingQueue,
 }
 
@@ -159,10 +162,10 @@ impl ImportJobService for ImportJobServiceImpl {
             }
             if let Some(existing) = import_job_repository.find_active_by_hash(tx, &file_hash).await? {
                 tracing::debug!(hash = %file_hash, "file already in import_jobs — skipping");
-                if existing.file_path == file_path {
-                    return Ok(FileQueueStatus::ActivelyProcessing);
+                if existing.status == ImportStatus::NeedsReview && existing.file_path != file_path {
+                    return Ok(FileQueueStatus::DuplicateIncomingQueue);
                 }
-                return Ok(FileQueueStatus::DuplicateIncomingQueue);
+                return Ok(FileQueueStatus::ActivelyProcessing);
             }
             let job = import_job_repository
                 .add_job(
@@ -475,10 +478,10 @@ mod tests {
     // ─── queue_file_if_new
     // ────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_queue_file_if_new_same_path_returns_actively_processing() {
-        // Same path as fake_job — pipeline is currently processing this file.
-        let existing = fake_job(ImportStatus::Pending);
+    /// Queues `/watch/{name}` while an import of `/watch/test.epub` with the
+    /// same content has the given status. Nothing may be queued.
+    async fn queue_while_import_is(status: ImportStatus, name: &str) -> FileQueueStatus {
+        let existing = fake_job(status);
         let mut import_mock = MockImportJobRepository::new();
         import_mock.expect_find_active_by_hash().returning(move |_, _| {
             let j = existing.clone();
@@ -489,12 +492,33 @@ mod tests {
         let job_mock = MockJobRepository::new(); // enqueue must NOT be called
         let svc = create_service_with_all_repos(import_mock, book_mock, job_mock);
 
-        let result = svc
-            .queue_file_if_new("/watch/test.epub".into(), "abc123".into(), crate::book::FileFormat::Epub, Utc::now())
+        svc.queue_file_if_new(format!("/watch/{name}"), "abc123".into(), crate::book::FileFormat::Epub, Utc::now())
             .await
-            .unwrap();
+            .unwrap()
+    }
 
-        assert_eq!(result, FileQueueStatus::ActivelyProcessing);
+    #[tokio::test]
+    async fn test_queue_file_if_new_same_path_returns_actively_processing() {
+        for status in [
+            ImportStatus::Pending,
+            ImportStatus::Extracting,
+            ImportStatus::Identifying,
+            ImportStatus::NeedsReview,
+        ] {
+            let result = queue_while_import_is(status.clone(), "test.epub").await;
+
+            assert_eq!(result, FileQueueStatus::ActivelyProcessing, "{status:?}");
+        }
+    }
+
+    /// It can be the same file under a new name, so it must be kept.
+    #[tokio::test]
+    async fn test_queue_file_if_new_other_path_returns_actively_processing_until_review() {
+        for status in [ImportStatus::Pending, ImportStatus::Extracting, ImportStatus::Identifying] {
+            let result = queue_while_import_is(status.clone(), "dupe.epub").await;
+
+            assert_eq!(result, FileQueueStatus::ActivelyProcessing, "{status:?}");
+        }
     }
 
     #[tokio::test]
@@ -610,22 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_queue_file_if_new_returns_duplicate_incoming_queue_status() {
-        let existing = fake_job(ImportStatus::Pending);
-        let mut import_mock = MockImportJobRepository::new();
-        import_mock.expect_find_active_by_hash().returning(move |_, _| {
-            let j = existing.clone();
-            Box::pin(async move { Ok(Some(j)) })
-        });
-        let mut book_mock = MockBookRepository::new();
-        book_mock.expect_find_file_by_hash().returning(|_, _| Box::pin(async { Ok(None) }));
-        let author_mock = MockAuthorRepository::new();
-        let job_mock = MockJobRepository::new();
-        let svc = create_service_with_author_repos(import_mock, book_mock, author_mock, job_mock);
-
-        let result = svc
-            .queue_file_if_new("/watch/dupe.epub".into(), "abc123".into(), crate::book::FileFormat::Epub, Utc::now())
-            .await
-            .unwrap();
+        let result = queue_while_import_is(ImportStatus::NeedsReview, "dupe.epub").await;
 
         assert_eq!(result, FileQueueStatus::DuplicateIncomingQueue);
     }

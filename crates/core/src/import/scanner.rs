@@ -120,15 +120,25 @@ impl ScanWorker {
     }
 
     async fn process_file(&self, path: &Path, file_format: crate::book::FileFormat) -> Result<(), Error> {
+        // An import stores its path as text. A path changed to fit would point
+        // to no file, so the import would fail and every scan would queue the
+        // file again.
+        let Some(file_path) = path.to_str() else {
+            tracing::warn!(path = %path.display(), "file name is not valid UTF-8 — skipping");
+            return Ok(());
+        };
+
         let hash = bb_utils::hash::hash_file(path)
             .await
             .map_err(|e| Error::Infrastructure(format!("file hashing failed: {e}")))?;
 
         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let file_path_str = path.to_string_lossy().into_owned();
         let detected_at = Utc::now();
 
-        let status = self.import_job_service.queue_file_if_new(file_path_str, hash, file_format, detected_at).await?;
+        let status = self
+            .import_job_service
+            .queue_file_if_new(file_path.to_owned(), hash, file_format, detected_at)
+            .await?;
 
         match status {
             FileQueueStatus::DuplicateLibraryFile { title, author } => {
@@ -148,10 +158,11 @@ impl ScanWorker {
                 }
             }
             FileQueueStatus::ActivelyProcessing => {
-                // The pipeline worker is currently processing this exact file.
-                // Leave it in place so store_original_file and store_book_file
-                // can still access it.
-                tracing::debug!(path = %path.display(), "file is actively being processed — skipping");
+                // An import of the same content isn't decided yet, and this can
+                // be its file, even under a new name. Leave it in place: the
+                // import may still need it, and a later scan decides about a
+                // renamed file or a second copy.
+                tracing::debug!(path = %path.display(), "an import of the same content is not decided yet — skipping");
             }
             FileQueueStatus::DuplicateIncomingQueue => {
                 let message = format!(r#""{file_name}" is already in the Incoming Review list. Moved to Trash."#);
@@ -310,7 +321,10 @@ pub(crate) fn create_bookdrop_scan_subsystem(
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::Arc};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
 
     use tempfile::tempdir;
     use tokio::sync::mpsc;
@@ -531,6 +545,71 @@ mod tests {
         worker.scan_once().await;
 
         assert!(file_path.exists(), "file must stay in the bookdrop");
+    }
+
+    // ── file name that is not valid UTF-8
+    // ─────────────────────────────────────
+
+    /// The messages of the scanner's warnings.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for Warnings {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "bb_core::import::scanner" && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_once_skips_a_file_name_that_is_not_valid_utf8() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempdir().expect("tempdir");
+        let file_path = dir.path().join(OsStr::from_bytes(b"dune-\xff.epub"));
+        // File systems on macOS reject such a name. The file isn't there then,
+        // but the scanner must skip the name before it opens the file.
+        let created = std::fs::write(&file_path, b"fake epub content").is_ok();
+        let mut file_store = MockFileStoreService::new();
+        let listed = file_path.clone();
+        file_store.expect_list_files().once().return_once(move |_| Box::pin(async { Ok(vec![listed]) }));
+        let mut format_svc = MockFormatService::new();
+        format_svc.expect_detect_format().returning(|_| Some(FileFormat::Epub));
+        // No queue_file_if_new, copy_to_bookdrop_trash or add_message calls
+        // expected
+        let mut worker = make_worker(MockImportJobService::new(), file_store, MockSystemMessageService::new());
+        worker.format_service = Arc::new(format_svc);
+        let warnings = Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+
+        worker.scan_once().await;
+
+        assert_eq!(*warnings.0.lock().unwrap(), ["file name is not valid UTF-8 — skipping"]);
+        assert_eq!(file_path.exists(), created, "file must stay in the bookdrop");
     }
 
     // ── unsupported_ebook_extension

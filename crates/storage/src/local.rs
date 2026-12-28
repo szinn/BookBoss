@@ -599,6 +599,14 @@ mod tests {
         files
     }
 
+    /// Makes any attempt to write a file in `Trash/Bookdrop/` again fail.
+    async fn make_trashed_file_read_only(library: &std::path::Path, name: &str) {
+        let path = library.join("Trash").join("Bookdrop").join(name);
+        let mut permissions = tokio::fs::metadata(&path).await.unwrap().permissions();
+        permissions.set_readonly(true);
+        tokio::fs::set_permissions(&path, permissions).await.unwrap();
+    }
+
     fn suffixed_dune(content: &[u8]) -> String {
         format!("dune_{}.epub", &bb_utils::hash::hash_bytes(content)[..8])
     }
@@ -623,6 +631,8 @@ mod tests {
         let store = test_store(dir.path().to_path_buf());
 
         trash_from_bookdrop(&store, "dune.epub", b"first").await;
+        make_trashed_file_read_only(dir.path(), "dune.epub").await;
+
         trash_from_bookdrop(&store, "dune.epub", b"first").await;
 
         assert_eq!(bookdrop_trash_files(dir.path()).await, [("dune.epub".to_owned(), b"first".to_vec())]);
@@ -634,11 +644,7 @@ mod tests {
         let store = test_store(dir.path().to_path_buf());
         trash_from_bookdrop(&store, "dune.epub", b"first").await;
         trash_from_bookdrop(&store, "dune.epub", b"second").await;
-        // A read-only copy makes any attempt to write it again fail.
-        let suffixed = dir.path().join("Trash").join("Bookdrop").join(suffixed_dune(b"second"));
-        let mut permissions = tokio::fs::metadata(&suffixed).await.unwrap().permissions();
-        permissions.set_readonly(true);
-        tokio::fs::set_permissions(&suffixed, permissions).await.unwrap();
+        make_trashed_file_read_only(dir.path(), &suffixed_dune(b"second")).await;
 
         trash_from_bookdrop(&store, "dune.epub", b"second").await;
 

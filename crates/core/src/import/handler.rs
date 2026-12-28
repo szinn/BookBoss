@@ -246,6 +246,11 @@ mod tests {
             self.trash.path().join(FILE_NAME)
         }
 
+        fn trashed_names(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(self.trash.path()).unwrap();
+            entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+        }
+
         fn write_file(&self, content: &[u8]) {
             std::fs::write(self.file(), content).unwrap();
         }
@@ -280,9 +285,8 @@ mod tests {
             assert!(scans > 100, "the scanner must run all the time, but scanned {scans} times");
         }
 
-        /// Adds an import of the file with [`CONTENT`], then tells the handler
-        /// that its job failed for good.
-        async fn fail_for_good(&self, status: ImportStatus, error: &str) {
+        /// Adds an import of the file with [`CONTENT`].
+        fn add_import(&self, status: ImportStatus) {
             let import = new_import(NewImportJob {
                 file_path: self.file().to_string_lossy().into_owned(),
                 file_hash: bb_utils::hash::hash_bytes(CONTENT),
@@ -290,6 +294,12 @@ mod tests {
                 detected_at: chrono::Utc::now(),
             });
             self.state.lock().unwrap().imports.push(ImportJob { status, ..import });
+        }
+
+        /// Adds an import of the file with [`CONTENT`], then tells the handler
+        /// that its job failed for good.
+        async fn fail_for_good(&self, status: ImportStatus, error: &str) {
+            self.add_import(status);
             let handler = ProcessImportHandler::new(self.core.clone());
 
             handler.on_failed(ProcessImportPayload { import_job_id: 1 }, error).await.unwrap();
@@ -611,6 +621,64 @@ mod tests {
         assert!(error.starts_with("file was replaced after it was queued: "), "{error}");
         assert_eq!(state.originals, [(new_hash, new_content.to_vec())]);
         assert_eq!(state.messages, []);
+    }
+
+    /// The file is still in the bookdrop, so it must not be called a duplicate
+    /// of the import that waits for its second attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_renamed_before_a_retry_gets_its_own_import() {
+        // Only the first attempt under the old name fails.
+        let server = TestServer::new(State {
+            failing_extractions: 1,
+            ..State::default()
+        });
+        server.write_file(CONTENT);
+        let new_path = server.bookdrop.path().join("renamed.epub");
+        let rename_file = async {
+            // The second attempt starts after 60 seconds.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            std::fs::rename(server.file(), &new_path).unwrap();
+        };
+
+        tokio::join!(server.run(), rename_file);
+
+        let state = server.state.lock().unwrap();
+        let imports: Vec<_> = state.imports.iter().map(|i| (PathBuf::from(&i.file_path), i.status.clone())).collect();
+        let expected = [(server.file(), ImportStatus::Error), (new_path, ImportStatus::NeedsReview)];
+        assert_eq!(imports, expected);
+        assert_eq!(state.messages, []);
+        assert_eq!(server.trashed_names(), [""; 0]);
+    }
+
+    /// Startup recovery and the health check can both queue the same import.
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_import_with_two_jobs_is_reported_and_trashed_once() {
+        let server = TestServer::new(State {
+            failing_extractions: usize::MAX,
+            ..State::default()
+        });
+        server.write_file(CONTENT);
+        server.add_import(ImportStatus::Pending);
+        for _ in 0..2 {
+            server.core.job_service.enqueue(&ProcessImportPayload { import_job_id: 1 }).await.unwrap();
+        }
+
+        server.run().await;
+
+        assert_eq!(server.import(), (ImportStatus::Error, Some("Validation error: not a zip file".to_owned())));
+        let jobs: Vec<_> = server
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .iter()
+            .map(|q| (q.job.status.clone(), q.job.attempt))
+            .collect();
+        let expected = [(JobStatus::Failed, 3), (JobStatus::Completed, 3)];
+        assert_eq!(jobs, expected, "the second job must be claimed a third time, and skip the failed import");
+        server.assert_only_message(r#""dune.epub" could not be imported: Validation error: not a zip file. Moved to Trash."#);
+        assert!(!server.file().exists());
+        assert_eq!(server.trashed_names(), [FILE_NAME]);
     }
 
     // ─── on_failed ───────────────────────────────────────────────────────────

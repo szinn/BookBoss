@@ -1266,6 +1266,10 @@ mod tests {
         processed.assert_reviewable();
         assert_eq!(processed.stored, ["cover", "sidecar"]);
         assert_eq!(processed.bookdrop_file.as_deref(), Some(&b"new content"[..]));
+        processed.assert_only_message(&format!(
+            r#""dune.epub" is ready for review, but these could not be stored: book file. {}"#,
+            Fault::Error.text("book")
+        ));
     }
 
     #[test]

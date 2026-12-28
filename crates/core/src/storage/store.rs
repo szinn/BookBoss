@@ -79,7 +79,8 @@ pub trait FileStoreService: Send + Sync {
     /// Keeps the file name of `source`; if a file with other content already
     /// has it, uses `{stem}_{hash_prefix}.{ext}` instead, with the first 8
     /// chars of the hash of `source`, overwriting whatever has that name. Does
-    /// not copy if the content is already under either name.
+    /// not copy if the content is already under the name to use; the suffixed
+    /// name is only checked if the preferred one is taken.
     async fn copy_to_bookdrop_trash(&self, source: &Path) -> Result<(), Error>;
 
     /// Removes a file by its library-root-relative path. No-op if the file

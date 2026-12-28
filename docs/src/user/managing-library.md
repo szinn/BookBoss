@@ -15,6 +15,8 @@ BookBoss acquires books through a bookdrop directory. The pipeline runs automati
 4. **Provider enrichment** — BookBoss queries external metadata providers (Hardcover, Open Library, Google Books) in parallel, using title+author similarity scoring to select the best match. Cover art is fetched from the most confident provider.
 5. **Review queue** — the book lands in the **Incoming** section of the library (requires the _Approve Imports_ capability)
 
+If a book can't be imported, BookBoss tries it three times. After that, a system message tells you why, and the file moves to `Trash/Bookdrop`.
+
 ### Reviewing and Approving
 
 Navigate to **Library > Incoming** to see books awaiting review.

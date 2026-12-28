@@ -9,8 +9,8 @@ use crate::setup;
 /// Adds a job and claims it, each in its own transaction as in the server.
 async fn insert_running_job(repos: &RepositoryService) -> Job {
     let tx = repos.repository().begin().await.unwrap();
-    // Due a minute ago, because MySQL and MariaDB round the time to seconds,
-    // and a job due now could be due in the future.
+    // Due a minute ago, because MySQL rounds the time to seconds, and a job due
+    // now could be due in the future. (MariaDB cuts the fraction off.)
     repos
         .job_repository()
         .enqueue_delayed(&*tx, "test_job", "payload".into(), 0, -Duration::minutes(1))

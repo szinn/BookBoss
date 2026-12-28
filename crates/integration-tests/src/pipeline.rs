@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use bb_core::{
     CoreServices, Error, RepositoryError,
@@ -9,7 +9,7 @@ use bb_core::{
         handler::{EnrichBookFilesHandler, EnrichBookFilesPayload},
     },
     import::ImportStatus,
-    jobs::JobHandler,
+    jobs::{Job, JobHandler},
     pipeline::{ExtractedAuthor, ExtractedMetadata},
     storage::{FileStoreService, MockFileStoreService},
 };
@@ -411,6 +411,23 @@ fn failing_store(library: &Path, failing: &[&str]) -> MockFileStoreService {
     store
 }
 
+/// Claims a job that was just queued. MySQL rounds the time a job is due to
+/// whole seconds, so it can be up to half a second in the future.
+async fn claim_new_job(ctx: &TestContext) -> Job {
+    let claimed = async {
+        loop {
+            let tx = ctx.repos.repository().begin().await.unwrap();
+            let job = ctx.repos.job_repository().claim_next(&*tx).await.unwrap();
+            tx.commit().await.unwrap();
+            if let Some(job) = job {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), claimed).await.expect("a job is queued")
+}
+
 /// Imports a book, but storing the `failing` parts fails. Then approves it with
 /// `title` and enriches its files.
 async fn approve_incomplete_import(ctx: &TestContext, name: &str, failing: &[&str], title: &str) {
@@ -449,9 +466,7 @@ async fn approve_incomplete_import(ctx: &TestContext, name: &str, failing: &[&st
     let sidecar = bb_formats::create_format_service().read_sidecar(&book_dir.join("metadata.opf")).await.unwrap();
     assert_eq!(sidecar.title, title, "{case}");
 
-    let tx = ctx.repos.repository().begin().await.unwrap();
-    let queued = ctx.repos.job_repository().claim_next(&*tx).await.unwrap().expect("enrichment is queued");
-    tx.commit().await.unwrap();
+    let queued = claim_new_job(ctx).await;
     let payload: EnrichBookFilesPayload = serde_json::from_value(queued.payload).unwrap();
     assert_eq!(
         (queued.job_type.as_str(), payload.book_id),
