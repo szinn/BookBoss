@@ -268,7 +268,11 @@ impl FileStoreService for LocalFileStore {
     async fn rename_book_files(&self, token: BookToken, old_slug: &str, new_slug: &str) -> Result<(), Error> {
         let book_dir = self.book_dir(token);
         let prefix = format!("{old_slug}.");
-        let mut entries = tokio::fs::read_dir(&book_dir).await.map_err(storage_unavailable)?;
+        let mut entries = match tokio::fs::read_dir(&book_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && tokio::fs::try_exists(&self.library_path).await.unwrap_or(false) => return Ok(()),
+            Err(e) => return Err(storage_unavailable(e)),
+        };
         while let Some(entry) = entries.next_entry().await.map_err(io_err)? {
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
@@ -337,6 +341,7 @@ impl FileStoreService for LocalFileStore {
 #[cfg(test)]
 mod tests {
     use bb_core::{
+        Error,
         book::{BookToken, FileFormat},
         storage::FileStoreService,
     };
@@ -434,6 +439,24 @@ mod tests {
         assert!(!book_dir.join("old-slug.pdf").exists(), "old pdf should not exist");
         // Non-matching file unchanged
         assert!(book_dir.join("cover.jpg").exists(), "cover.jpg should be untouched");
+    }
+
+    #[tokio::test]
+    async fn rename_book_files_accepts_a_missing_book_folder() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path().to_path_buf());
+
+        store.rename_book_files(test_token(), "old-slug", "new-slug").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_book_files_fails_if_the_library_folder_is_missing() {
+        let dir = tempdir().unwrap();
+        let store = test_store(dir.path().join("unmounted"));
+
+        let result = store.rename_book_files(test_token(), "old-slug", "new-slug").await;
+
+        assert!(matches!(result, Err(Error::StorageUnavailable(_))), "unexpected result: {result:?}");
     }
 
     #[tokio::test]

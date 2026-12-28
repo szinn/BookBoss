@@ -1,18 +1,12 @@
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
-use bb_utils::hash::{HashError, hash_file};
-
-use super::{ImportJob, ImportJobId, ImportStatus, ProcessImportPayload};
+use super::{ImportJob, ImportJobId, ImportStatus, ProcessImportPayload, import_message};
 use crate::{
     CoreServices, Error, RepositoryError,
     jobs::JobHandler,
-    message::{MessageSeverity, NewSystemMessage, short_error},
+    message::{MessageSeverity, short_error},
     repository::transaction,
-    storage::move_to_bookdrop_trash,
+    storage::{ImportedFile, trash_imported_file},
 };
 
 /// Handles `process_import` jobs by fetching the `ImportJob` and running it
@@ -25,42 +19,9 @@ pub(crate) struct ProcessImportHandler {
     core: Arc<CoreServices>,
 }
 
-/// What happened to the bookdrop file of an import that failed for good.
-#[derive(Clone, Copy)]
-enum FailedFile {
-    Trashed,
-    /// It was replaced or removed since the import was queued, so there was
-    /// nothing to move.
-    Gone,
-    /// It should be in the trash, but is still in the bookdrop.
-    NotMoved,
-}
-
 impl ProcessImportHandler {
     pub(crate) fn new(core: Arc<CoreServices>) -> Self {
         Self { core }
-    }
-
-    /// Moves the import's file to the trash, unless another file has taken its
-    /// place. A file that takes its place between hashing and deleting is
-    /// trashed or deleted too; this short window is accepted.
-    async fn trash_file(&self, path: &Path, expected_hash: &str) -> FailedFile {
-        match hash_file(path).await {
-            Ok(hash) if hash == expected_hash => {}
-            Ok(_) => return FailedFile::Gone,
-            Err(HashError::Io(e)) if e.kind() == ErrorKind::NotFound => return FailedFile::Gone,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "cannot read the file of a failed import");
-                return FailedFile::NotMoved;
-            }
-        }
-        match move_to_bookdrop_trash(self.core.file_store.as_ref(), path).await {
-            Ok(()) => FailedFile::Trashed,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "failed to move the file of a failed import to trash");
-                FailedFile::NotMoved
-            }
-        }
     }
 
     /// Stores the final status and error text, unless the import was finished
@@ -125,33 +86,28 @@ impl JobHandler for ProcessImportHandler {
         // can queue it once the import is `Error`. That import ends as `Error`
         // too, because its file is gone.
         let path = PathBuf::from(&import.file_path);
-        let file = self.trash_file(&path, &import.file_hash).await;
+        let file = trash_imported_file(self.core.file_store.as_ref(), &path, &import.file_hash).await;
 
         // A file that couldn't be moved must not be queued again and again, so
         // its import stays `Pending`.
         let status = match file {
-            FailedFile::Trashed | FailedFile::Gone => ImportStatus::Error,
-            FailedFile::NotMoved => ImportStatus::Pending,
+            ImportedFile::Trashed | ImportedFile::Gone => ImportStatus::Error,
+            ImportedFile::NotMoved => ImportStatus::Pending,
         };
         // Go on after an error: the user must know where the file went.
         if let Err(e) = self.end_import(import.id, status, error).await {
             tracing::error!(import_job_id = import.id, error = %e, "failed to update an import that failed for good");
         }
 
-        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let outcome = match file {
-            FailedFile::Trashed => " Moved to Trash.",
-            FailedFile::Gone => "",
-            FailedFile::NotMoved => " It could not be moved to Trash, so it is still in the bookdrop and will be tried again later.",
+            ImportedFile::Trashed => " Moved to Trash.",
+            ImportedFile::Gone => "",
+            ImportedFile::NotMoved => " It could not be moved to Trash, so it is still in the bookdrop and will be tried again later.",
         };
-        let message = format!(r#""{file_name}" could not be imported: {}.{outcome}"#, short_error(error));
+        let text = format!("could not be imported: {}.{outcome}", short_error(error));
         self.core
             .system_message_service
-            .add_message(NewSystemMessage {
-                source_task: "import.process".into(),
-                severity: MessageSeverity::Error,
-                message,
-            })
+            .add_message(import_message(&path, MessageSeverity::Error, &text))
             .await?;
         Ok(())
     }

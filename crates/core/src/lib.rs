@@ -127,15 +127,16 @@ impl CoreServices {
         let event_service = create_event_service(64);
         let job_service = create_job_service(repository_service.clone());
         let metadata_service = create_metadata_service();
+        let system_message_service: Arc<dyn SystemMessageService> = Arc::new(SystemMessageServiceImpl::new(repository_service.clone(), event_service.clone()));
         let pipeline_service: Arc<dyn PipelineService> = Arc::new(PipelineServiceImpl::new(
             repository_service.clone(),
             file_store.clone(),
             format_service.clone(),
             metadata_service.clone(),
             event_service.clone(),
+            system_message_service.clone(),
         ));
         let (health_service, health_subsystem) = create_health_subsystem(job_service.clone(), event_service.clone());
-        let system_message_service: Arc<dyn SystemMessageService> = Arc::new(SystemMessageServiceImpl::new(repository_service.clone(), event_service.clone()));
 
         let (import_job_service, bookdrop_scan_subsystem) = {
             let (svc, subsystem) = create_bookdrop_scan_subsystem(

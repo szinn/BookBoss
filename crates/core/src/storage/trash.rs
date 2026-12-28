@@ -1,6 +1,19 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
+
+use bb_utils::hash::{HashError, hash_file};
 
 use crate::{Error, storage::FileStoreService};
+
+/// What [`trash_imported_file`] did with a file.
+#[derive(Clone, Copy)]
+pub(crate) enum ImportedFile {
+    Trashed,
+    /// It was replaced or removed since the import was queued, so there was
+    /// nothing to move.
+    Gone,
+    /// It should be in the trash, but is still in the bookdrop.
+    NotMoved,
+}
 
 /// Moves a bookdrop file to `Trash/Bookdrop/`: copies it there, then deletes
 /// the original.
@@ -14,6 +27,28 @@ pub(crate) async fn move_to_bookdrop_trash(file_store: &dyn FileStoreService, pa
     tokio::fs::remove_file(path)
         .await
         .map_err(|e| Error::Infrastructure(format!("failed to remove bookdrop file after trash copy: {e}")))
+}
+
+/// Moves the bookdrop file of an import to the trash, unless another file has
+/// taken its place. A file that takes its place between hashing and deleting is
+/// trashed or deleted too; this short window is accepted.
+pub(crate) async fn trash_imported_file(file_store: &dyn FileStoreService, path: &Path, expected_hash: &str) -> ImportedFile {
+    match hash_file(path).await {
+        Ok(hash) if hash == expected_hash => {}
+        Ok(_) => return ImportedFile::Gone,
+        Err(HashError::Io(e)) if e.kind() == ErrorKind::NotFound => return ImportedFile::Gone,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read the bookdrop file of an import");
+            return ImportedFile::NotMoved;
+        }
+    }
+    match move_to_bookdrop_trash(file_store, path).await {
+        Ok(()) => ImportedFile::Trashed,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to move the bookdrop file of an import to trash");
+            ImportedFile::NotMoved
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,12 +1,21 @@
-use bb_core::{
-    Error, RepositoryError,
-    book::{AuthorRole, BookQuery, BookStatus},
-    collection::BookEdit,
-    import::ImportStatus,
-    pipeline::{ExtractedAuthor, ExtractedMetadata},
-};
+use std::{path::Path, sync::Arc};
 
-use crate::{fixtures, setup};
+use bb_core::{
+    CoreServices, Error, RepositoryError,
+    book::{AuthorRole, BookQuery, BookStatus, FileFormat, FileRole},
+    collection::BookEdit,
+    format::{
+        FormatService, MockFormatService,
+        handler::{EnrichBookFilesHandler, EnrichBookFilesPayload},
+    },
+    import::ImportStatus,
+    jobs::JobHandler,
+    pipeline::{ExtractedAuthor, ExtractedMetadata},
+    storage::{FileStoreService, MockFileStoreService},
+};
+use bb_storage::LocalFileStore;
+
+use crate::{context::TestContext, fixtures, setup};
 
 // ── Helpers
 // ──────────────────────────────────────────────────────────────────────
@@ -319,4 +328,174 @@ async fn approve_job_fails_when_not_needs_review() {
     let result = svc.collection_service.approve_book(job.token, 1, edit, &std::env::temp_dir()).await;
 
     assert!(matches!(result, Err(Error::RepositoryError(RepositoryError::NotFound) | Error::Validation(_))));
+}
+
+// ── Approving an import whose files could not all be stored
+// ─────────────────────────────────────────────────────────────
+
+const BOOK_FILE: &str = "book file";
+const COVER: &str = "cover";
+const SIDECAR: &str = "metadata file";
+
+/// Builds services on a real library folder that writes real sidecars.
+/// Enrichment writes empty files.
+fn services_on(ctx: &TestContext, file_store: Arc<dyn FileStoreService>, sidecar_fails: bool) -> Arc<CoreServices> {
+    let mut formats = MockFormatService::new();
+    formats.expect_extract_metadata().returning(|_| {
+        let metadata = ExtractedMetadata {
+            cover_bytes: Some(b"cover".to_vec()),
+            ..stub_metadata()
+        };
+        Box::pin(async { Ok((FileFormat::Epub, metadata)) })
+    });
+    formats.expect_enrich().returning(|_| Box::pin(async { Ok(()) }));
+    formats.expect_write_sidecar().returning(move |path, sidecar| {
+        let (path, sidecar) = (path.to_owned(), sidecar.clone());
+        Box::pin(async move {
+            if sidecar_fails {
+                return Err(Error::Infrastructure("simulated".into()));
+            }
+            bb_formats::create_format_service().write_sidecar(&path, &sidecar).await
+        })
+    });
+    bb_core::create_services(
+        bb_core::test_support::default_external_services_builder()
+            .repository_service(ctx.repos.clone())
+            .file_store(file_store)
+            .format_service(Arc::new(formats))
+            .build()
+            .unwrap(),
+        "test-encryption-secret",
+    )
+    .unwrap()
+}
+
+/// The store of `library`, but it can't store the book file or the cover if
+/// they are in `failing`. Has only what an import needs.
+fn failing_store(library: &Path, failing: &[&str]) -> MockFileStoreService {
+    let real = Arc::new(LocalFileStore::new(library.to_owned()));
+    let mut store = MockFileStoreService::new();
+    store.expect_source_file_exists().returning(|_| Box::pin(async { true }));
+    let s = real.clone();
+    store.expect_metadata_path().returning(move |token| s.metadata_path(token));
+    let s = real.clone();
+    store.expect_store_original_file().returning(move |hash, name, source| {
+        let (s, hash, name, source) = (s.clone(), hash.to_owned(), name.to_owned(), source.to_owned());
+        Box::pin(async move { s.store_original_file(&hash, &name, &source).await })
+    });
+    let s = real.clone();
+    store.expect_copy_to_bookdrop_trash().returning(move |source| {
+        let (s, source) = (s.clone(), source.to_owned());
+        Box::pin(async move { s.copy_to_bookdrop_trash(&source).await })
+    });
+    let (s, fails) = (real.clone(), failing.contains(&BOOK_FILE));
+    store.expect_store_book_file().returning(move |token, slug, format, source| {
+        let (s, slug, source) = (s.clone(), slug.to_owned(), source.to_owned());
+        Box::pin(async move {
+            if fails {
+                return Err(Error::Infrastructure("simulated".into()));
+            }
+            s.store_book_file(token, &slug, format, &source).await
+        })
+    });
+    let (s, fails) = (real, failing.contains(&COVER));
+    store.expect_store_cover().returning(move |token, data| {
+        let (s, data) = (s.clone(), data.to_owned());
+        Box::pin(async move {
+            if fails {
+                return Err(Error::Infrastructure("simulated".into()));
+            }
+            s.store_cover(token, &data).await
+        })
+    });
+    store
+}
+
+/// Imports a book, but storing the `failing` parts fails. Then approves it with
+/// `title` and enriches its files.
+async fn approve_incomplete_import(ctx: &TestContext, name: &str, failing: &[&str], title: &str) {
+    let case = format!("without {failing:?}, approved as {title:?}");
+    let library = tempfile::tempdir().unwrap();
+    let real_store = Arc::new(LocalFileStore::new(library.path().to_owned()));
+    let importing = services_on(ctx, Arc::new(failing_store(library.path(), failing)), failing.contains(&SIDECAR));
+    let (job, bookdrop) = fixtures::insert_import_job_with_file(&ctx.repos, name).await;
+
+    let job = importing.pipeline_service.process_job(job).await.unwrap();
+
+    assert_eq!(job.status, ImportStatus::NeedsReview, "{case}");
+    let messages = importing.system_message_service.list_messages().await.unwrap();
+    let start = format!(r#""{name}.epub" is ready for review, but these could not be stored: {}. "#, failing.join(", "));
+    assert_eq!(messages.iter().filter(|m| m.message.starts_with(&start)).count(), 1, "{case}: {messages:?}");
+    assert!(!bookdrop.path().join(format!("{name}.epub")).exists(), "{case}");
+    let trashed = library.path().join("Trash/Bookdrop").join(format!("{name}.epub"));
+    assert_eq!(trashed.exists(), failing.contains(&BOOK_FILE), "{case}");
+    let book_id = job.candidate_book_id.expect("candidate_book_id set");
+    let book = fixtures::find_book_by_id(&ctx.repos, book_id).await.expect("book found");
+    assert_eq!(book.has_cover, !failing.contains(&COVER), "{case}");
+    let book_dir = library.path().join(book.token.to_string());
+    assert_eq!(book_dir.exists(), failing.len() < 3, "{case}");
+
+    // From here on, everything can be stored again.
+    let services = services_on(ctx, real_store, false);
+    let reviewer = fixtures::insert_user(&ctx.repos, &format!("reviewer_{name}")).await;
+    services
+        .collection_service
+        .approve_book(job.token, reviewer.id, minimal_edit(title, "Test Author"), &std::env::temp_dir())
+        .await
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+    let approved = fixtures::find_book_by_id(&ctx.repos, book_id).await.expect("book found");
+    assert_eq!((approved.status, approved.title.as_str()), (BookStatus::Available, title), "{case}");
+    let sidecar = bb_formats::create_format_service().read_sidecar(&book_dir.join("metadata.opf")).await.unwrap();
+    assert_eq!(sidecar.title, title, "{case}");
+
+    let tx = ctx.repos.repository().begin().await.unwrap();
+    let queued = ctx.repos.job_repository().claim_next(&*tx).await.unwrap().expect("enrichment is queued");
+    tx.commit().await.unwrap();
+    let payload: EnrichBookFilesPayload = serde_json::from_value(queued.payload).unwrap();
+    assert_eq!(
+        (queued.job_type.as_str(), payload.book_id),
+        (EnrichBookFilesHandler::JOB_TYPE, book_id),
+        "{case}"
+    );
+    EnrichBookFilesHandler::new(services.clone()).handle(payload).await.unwrap();
+
+    let files = services.book_service.files_for_book(book_id).await.unwrap();
+    for file in &files {
+        assert!(library.path().join(&file.path).exists(), "{case}: {}", file.path);
+    }
+    assert_eq!(files.iter().filter(|f| f.file_role == FileRole::Enriched).count(), 2, "{case}");
+
+    // No file has the old title, and the cover is there if it was stored.
+    let slug = bb_core::book::book_slug(title, Some("Test Author"));
+    let mut expected = vec!["metadata.opf".to_owned()];
+    expected.extend([FileFormat::Epub, FileFormat::Kepub].map(|f| format!("{slug}.{}", f.extension())));
+    if !failing.contains(&COVER) {
+        expected.push("cover.jpg".to_owned());
+    }
+    expected.sort();
+    let mut names: Vec<_> = std::fs::read_dir(&book_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, expected, "{case}");
+}
+
+const INCOMPLETE_IMPORTS: [&[&str]; 4] = [&[BOOK_FILE], &[COVER], &[SIDECAR], &[BOOK_FILE, COVER, SIDECAR]];
+
+#[tokio::test]
+async fn an_incomplete_import_can_be_approved_unchanged() {
+    let ctx = setup().await;
+    for (i, failing) in INCOMPLETE_IMPORTS.into_iter().enumerate() {
+        approve_incomplete_import(&ctx, &format!("incomplete_{i}"), failing, "The Test Book").await;
+    }
+}
+
+#[tokio::test]
+async fn an_incomplete_import_can_be_approved_with_a_changed_title() {
+    let ctx = setup().await;
+    for (i, failing) in INCOMPLETE_IMPORTS.into_iter().enumerate() {
+        approve_incomplete_import(&ctx, &format!("retitled_{i}"), failing, "Another Title").await;
+    }
 }

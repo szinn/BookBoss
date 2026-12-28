@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use bb_utils::{
     hash::hash_file,
@@ -8,15 +11,19 @@ use bb_utils::{
 
 use crate::{
     Error,
-    book::{AuthorRole, BookStatus, FileRole, IdentifierType, MetadataSource, NewAuthor, NewBook, NewGenre, NewPublisher, NewSeries, NewTag, book_slug},
+    book::{
+        AuthorRole, Book, BookId, BookStatus, FileFormat, FileRole, IdentifierType, MetadataSource, NewAuthor, NewBook, NewGenre, NewPublisher, NewSeries,
+        NewTag, book_slug,
+    },
     catch_panic::catch_panic,
     event::EventService,
     format::FormatService,
-    import::{ImportJob, ImportJobId, ImportSource, ImportStatus},
+    import::{ImportJob, ImportJobId, ImportSource, ImportStatus, import_message},
+    message::{MessageSeverity, SystemMessageService, short_error},
     metadata::MetadataService,
     pipeline::ProviderBook,
     repository::{RepositoryService, read_only_transaction, transaction},
-    storage::{BookSidecar, FileStoreService, SidecarAuthor, SidecarFile, SidecarIdentifier, SidecarSeries},
+    storage::{BookSidecar, FileStoreService, SidecarAuthor, SidecarFile, SidecarIdentifier, SidecarSeries, trash_imported_file},
 };
 
 #[async_trait::async_trait]
@@ -28,6 +35,9 @@ pub trait PipelineService: Send + Sync {
     ///
     /// Returns the updated import job with `NeedsReview` status and
     /// `candidate_book_id` set, or `Rejected` if the file is a duplicate.
+    ///
+    /// Once the import can be reviewed, this returns `Ok`: if storing the book
+    /// file, the cover or the sidecar fails, a system message says so.
     ///
     /// After an error the import job is `Pending` with the error's text, so
     /// that it can be processed again.
@@ -44,6 +54,7 @@ pub struct PipelineServiceImpl {
     format_service: Arc<dyn FormatService>,
     metadata_service: Arc<dyn MetadataService>,
     event_service: Arc<dyn EventService>,
+    system_message_service: Arc<dyn SystemMessageService>,
 }
 
 impl PipelineServiceImpl {
@@ -53,6 +64,7 @@ impl PipelineServiceImpl {
         format_service: Arc<dyn FormatService>,
         metadata_service: Arc<dyn MetadataService>,
         event_service: Arc<dyn EventService>,
+        system_message_service: Arc<dyn SystemMessageService>,
     ) -> Self {
         Self {
             repository_service,
@@ -60,6 +72,7 @@ impl PipelineServiceImpl {
             format_service,
             metadata_service,
             event_service,
+            system_message_service,
         }
     }
 }
@@ -135,6 +148,18 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Describes the parts of an import that could not be stored, for a system
+/// message.
+fn missing_parts_text(missing: &[(&str, Error)]) -> String {
+    let parts: Vec<_> = missing.iter().map(|(part, _)| *part).collect();
+    let errors: Vec<_> = missing.iter().map(|(_, error)| error.to_string()).collect();
+    format!(
+        "is ready for review, but these could not be stored: {}. {}",
+        parts.join(", "),
+        short_error(&errors.join("; "))
+    )
 }
 
 /// Returns the minimum side of an image's dimensions, used for quality
@@ -630,22 +655,9 @@ impl PipelineServiceImpl {
         })
         .await?;
 
-        // ── 12. Store book file (moves it into the library directory)
-        // ──────────
-        let slug = {
-            let first_author = final_meta.authors.as_deref().and_then(|a| a.first()).map(|a| a.name.as_str());
-            book_slug(&book.title, first_author)
-        };
-        self.file_store.store_book_file(book.token, &slug, detected_format.clone(), &path).await?;
-
-        // ── 13. Store cover image
-        // ──────────────────────────────────────────────
-        if let Some(data) = &cover_bytes {
-            self.file_store.store_cover(book.token, data).await?;
-        }
-
-        // ── 14. Write metadata sidecar
-        // ────────────────────────────────────────
+        // ── 12. Store the files. The import can be reviewed now, so nothing
+        // that fails from here on may make the job fail.
+        // ───────────────────────────────────────────
         let sidecar = BookSidecar {
             title: book.title.clone(),
             authors: sidecar_authors,
@@ -664,16 +676,77 @@ impl PipelineServiceImpl {
             status: BookStatus::Incoming,
             metadata_source: book_metadata_source,
             files: vec![SidecarFile {
-                format: detected_format,
+                format: detected_format.clone(),
                 hash: updated_job.file_hash.clone(),
             }],
         };
-        let sidecar_path = self.file_store.metadata_path(book.token);
-        self.format_service.write_sidecar(&sidecar_path, &sidecar).await?;
+        self.store_files(&updated_job, &book, detected_format, cover_bytes.as_deref(), &sidecar).await;
 
         self.event_service.notify_incoming_changed();
 
         Ok(updated_job)
+    }
+
+    /// Stores the book file, the cover and the sidecar of an import that can be
+    /// reviewed. Each is tried even if another fails or panics. If any is
+    /// missing afterwards, one system message lists them.
+    async fn store_files(&self, import: &ImportJob, book: &Book, format: FileFormat, cover: Option<&[u8]>, sidecar: &BookSidecar) {
+        let path = Path::new(&import.file_path);
+        let mut missing: Vec<(&str, Error)> = Vec::new();
+
+        let slug = book_slug(&book.title, sidecar.authors.first().map(|a| a.name.as_str()));
+        if let Err(e) = catch_panic(async { self.file_store.store_book_file(book.token, &slug, format, path).await }).await {
+            missing.push(("book file", e));
+            // `Originals/` has a copy, which enrichment uses after approval.
+            let trashed = catch_panic(async { Ok(trash_imported_file(self.file_store.as_ref(), path, &import.file_hash).await) }).await;
+            if let Err(e) = trashed {
+                tracing::warn!(import_job_id = import.id, error = %e, "failed to move the bookdrop file of an import to trash");
+            }
+        }
+
+        if let Some(data) = cover
+            && let Err(e) = catch_panic(async { self.file_store.store_cover(book.token, data).await }).await
+        {
+            missing.push(("cover", e));
+            if let Err(e) = catch_panic(self.clear_has_cover(book.id)).await {
+                tracing::warn!(book_id = book.id, error = %e, "failed to record that a book has no cover");
+            }
+        }
+
+        let sidecar_written = catch_panic(async {
+            let sidecar_path = self.file_store.metadata_path(book.token);
+            self.format_service.write_sidecar(&sidecar_path, sidecar).await
+        })
+        .await;
+        if let Err(e) = sidecar_written {
+            missing.push(("metadata file", e));
+        }
+
+        if missing.is_empty() {
+            return;
+        }
+        for (part, error) in &missing {
+            tracing::warn!(import_job_id = import.id, part, %error, "failed to store a part of an import");
+        }
+        let message = import_message(path, MessageSeverity::Warning, &missing_parts_text(&missing));
+        if let Err(e) = catch_panic(async { self.system_message_service.add_message(message).await }).await {
+            tracing::warn!(import_job_id = import.id, error = %e, "failed to post a system message about missing files");
+        }
+    }
+
+    /// Sets `has_cover` to false. Loads the book again, because a reviewer may
+    /// already have changed or deleted it.
+    async fn clear_has_cover(&self, book_id: BookId) -> Result<(), Error> {
+        let book_repo = self.repository_service.book_repository().clone();
+        transaction(&**self.repository_service.repository(), |tx| {
+            Box::pin(async move {
+                if let Some(book) = book_repo.find_by_id(tx, book_id).await? {
+                    book_repo.update_book(tx, Book { has_cover: false, ..book }).await?;
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
     /// Best-effort: if `process_job_inner` failed or panicked and the import
@@ -709,20 +782,21 @@ impl PipelineServiceImpl {
 #[cfg(test)]
 mod tests {
     use std::{
-        path::Path,
+        path::{Path, PathBuf},
         sync::{Arc, Mutex},
     };
 
     use bb_utils::hash::hash_bytes;
     use tempfile::tempdir;
 
-    use super::{PipelineService, PipelineServiceImpl, cover_min_side, image_dimensions, provider_priority};
+    use super::{PipelineService, PipelineServiceImpl, cover_min_side, image_dimensions, missing_parts_text, provider_priority};
     use crate::{
-        Error,
-        book::{FileFormat, repository::book::MockBookRepository},
-        event::create_event_service,
+        Error, RepositoryError,
+        book::{Book, BookFile, BookStatus, FileFormat, repository::book::MockBookRepository},
+        event::{AppEvent, create_event_service},
         format::MockFormatService,
         import::{ImportJob, ImportJobToken, ImportStatus, repository::import_job::MockImportJobRepository},
+        message::{MessageSeverity, SystemMessage, service::MockSystemMessageService},
         metadata::create_metadata_service,
         pipeline::ExtractedMetadata,
         repository::testing::default_repository_service_builder,
@@ -731,20 +805,10 @@ mod tests {
 
     // ── process_job ──────────────────────────────────────────────────────────
 
-    /// Runs an import that fails when its status is `failing_in`, and returns
-    /// it as stored afterwards.
-    async fn run_failing_import(failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        std::fs::write(&path, b"content").unwrap();
-        run_import(&path, failing_in, fail).await
-    }
-
-    /// Runs an import of the file at `path`, which must fail, and returns it as
-    /// stored afterwards. The import's hash is that of `content`.
-    async fn run_import(path: &Path, failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
+    /// An import of the file at `path`, with the hash of `content`.
+    fn pending_import(path: &Path) -> ImportJob {
         let now = chrono::Utc::now();
-        let job = ImportJob {
+        ImportJob {
             id: 1,
             version: 1,
             token: ImportJobToken::new(1),
@@ -760,8 +824,22 @@ mod tests {
             reviewed_at: None,
             created_at: now,
             updated_at: now,
-        };
+        }
+    }
 
+    /// Runs an import that fails when its status is `failing_in`, and returns
+    /// it as stored afterwards.
+    async fn run_failing_import(failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        std::fs::write(&path, b"content").unwrap();
+        run_import(&path, failing_in, fail).await
+    }
+
+    /// Runs an import of the file at `path`, which must fail, and returns it as
+    /// stored afterwards. The import's hash is that of `content`.
+    async fn run_import(path: &Path, failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
+        let job = pending_import(path);
         let stored = Arc::new(Mutex::new(job.clone()));
         let mut import_jobs = MockImportJobRepository::new();
         let updated = stored.clone();
@@ -803,6 +881,7 @@ mod tests {
             Arc::new(formats),
             create_metadata_service(),
             create_event_service(16),
+            Arc::new(MockSystemMessageService::new()),
         );
 
         let error = pipeline.process_job(job).await.unwrap_err();
@@ -846,6 +925,359 @@ mod tests {
         assert!(error.to_string().contains("file hashing failed"), "{error}");
         assert_eq!(stored.status, ImportStatus::Pending);
         assert_eq!(stored.error_message, Some(error.to_string()));
+    }
+
+    // ── Storing the files of an import that can be reviewed ──────────────────
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        Error,
+        Panic,
+    }
+
+    impl Fault {
+        fn happen(self, what: &str) -> Error {
+            match self {
+                Self::Error => Error::Infrastructure(format!("{what} simulated")),
+                Self::Panic => panic!("{what} simulated"),
+            }
+        }
+
+        /// The text of the error that this fault leads to.
+        fn text(self, what: &str) -> String {
+            match self {
+                Self::Error => format!("Infrastructure error: {what} simulated"),
+                Self::Panic => format!("Infrastructure error: the job crashed: {what} simulated"),
+            }
+        }
+    }
+
+    /// What goes wrong in the last step of an import.
+    #[derive(Clone, Copy, Default)]
+    struct Faults {
+        book_file: Option<Fault>,
+        cover: Option<Fault>,
+        sidecar: Option<Fault>,
+        trash: Option<Fault>,
+        update_book: Option<Fault>,
+        add_message: Option<Fault>,
+        /// Another file takes the place of the bookdrop file.
+        replace_file: bool,
+    }
+
+    /// An import after it was processed.
+    struct Processed {
+        result: Result<ImportJob, Error>,
+        /// What was stored or trashed, in this order.
+        stored: Vec<&'static str>,
+        book: Book,
+        messages: Vec<(String, MessageSeverity, String)>,
+        incoming_changed: bool,
+        /// The content of the file in the bookdrop.
+        bookdrop_file: Option<Vec<u8>>,
+    }
+
+    impl Processed {
+        fn assert_reviewable(&self) {
+            let import = self.result.as_ref().unwrap();
+            assert_eq!((import.status.clone(), import.candidate_book_id), (ImportStatus::NeedsReview, Some(1)));
+            assert!(self.incoming_changed);
+        }
+
+        fn assert_only_message(&self, text: &str) {
+            let expected = ("import.process".to_owned(), MessageSeverity::Warning, text.to_owned());
+            assert_eq!(self.messages, [expected]);
+        }
+    }
+
+    /// Processes an import of `dune.epub`, which has a cover. While the cover
+    /// is being stored, a reviewer changes the book's description.
+    async fn process_with(faults: Faults) -> Processed {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dune.epub");
+        std::fs::write(&path, b"content").unwrap();
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let book = Arc::new(Mutex::new(Book::fake(1, "unset", BookStatus::Incoming)));
+        let messages = Arc::new(Mutex::new(Vec::new()));
+
+        let mut import_jobs = MockImportJobRepository::new();
+        import_jobs.expect_update_job().returning(|_, job| Box::pin(std::future::ready(Ok(job))));
+        import_jobs.expect_find_by_id().returning(|_, _| Box::pin(std::future::ready(Ok(None))));
+
+        let mut books = MockBookRepository::new();
+        books.expect_find_file_by_hash().returning(|_, _| Box::pin(std::future::ready(Ok(None))));
+        books
+            .expect_add_book_file()
+            .returning(|_, _, _, _, _, _, _| Box::pin(std::future::ready(Ok(BookFile::fake(1, "epub")))));
+        let shared = book.clone();
+        books.expect_add_book().returning(move |_, new| {
+            let mut book = shared.lock().unwrap();
+            book.title = new.title;
+            book.has_cover = new.has_cover;
+            Box::pin(std::future::ready(Ok(book.clone())))
+        });
+        let shared = book.clone();
+        books
+            .expect_find_by_id()
+            .returning(move |_, _| Box::pin(std::future::ready(Ok(Some(shared.lock().unwrap().clone())))));
+        let shared = book.clone();
+        books.expect_update_book().returning(move |_, mut updated| {
+            let result = if let Some(fault) = faults.update_book {
+                Err(fault.happen("update"))
+            } else {
+                let mut book = shared.lock().unwrap();
+                if updated.version == book.version {
+                    updated.version += 1;
+                    book.clone_from(&updated);
+                    Ok(updated)
+                } else {
+                    Err(RepositoryError::Conflict.into())
+                }
+            };
+            Box::pin(std::future::ready(result))
+        });
+        let repository_service = default_repository_service_builder()
+            .import_job_repository(Arc::new(import_jobs))
+            .book_repository(Arc::new(books))
+            .build()
+            .expect("all fields provided");
+
+        let mut formats = MockFormatService::new();
+        formats.expect_extract_metadata().returning(|_| {
+            let metadata = ExtractedMetadata {
+                cover_bytes: Some(b"cover".to_vec()),
+                ..ExtractedMetadata::default()
+            };
+            Box::pin(std::future::ready(Ok((FileFormat::Epub, metadata))))
+        });
+        let shared = stored.clone();
+        formats.expect_write_sidecar().returning(move |_, _| {
+            let result = faults.sidecar.map_or(Ok(()), |f| Err(f.happen("sidecar")));
+            if result.is_ok() {
+                shared.lock().unwrap().push("sidecar");
+            }
+            Box::pin(std::future::ready(result))
+        });
+
+        let mut file_store = MockFileStoreService::new();
+        file_store.expect_source_file_exists().returning(|_| Box::pin(std::future::ready(true)));
+        file_store
+            .expect_store_original_file()
+            .returning(|_, _, _| Box::pin(std::future::ready(Ok("Originals/dune.epub".to_owned()))));
+        file_store.expect_metadata_path().returning(|_| PathBuf::from("metadata.opf"));
+        let shared = stored.clone();
+        file_store.expect_store_book_file().returning(move |_, _, _, source| {
+            if faults.replace_file {
+                std::fs::write(source, b"new content").unwrap();
+            }
+            let result = if let Some(fault) = faults.book_file {
+                Err(fault.happen("book"))
+            } else {
+                std::fs::remove_file(source).unwrap();
+                shared.lock().unwrap().push("book");
+                Ok("dune.epub".to_owned())
+            };
+            Box::pin(std::future::ready(result))
+        });
+        let (shared, reviewed) = (stored.clone(), book.clone());
+        file_store.expect_store_cover().returning(move |_, _| {
+            let mut book = reviewed.lock().unwrap();
+            book.description = Some("by the reviewer".to_owned());
+            book.version += 1;
+            drop(book);
+            let result = faults.cover.map_or(Ok(()), |f| Err(f.happen("cover")));
+            if result.is_ok() {
+                shared.lock().unwrap().push("cover");
+            }
+            Box::pin(std::future::ready(result))
+        });
+        let shared = stored.clone();
+        file_store.expect_copy_to_bookdrop_trash().returning(move |_| {
+            let result = faults.trash.map_or(Ok(()), |f| Err(f.happen("trash")));
+            if result.is_ok() {
+                shared.lock().unwrap().push("trash");
+            }
+            Box::pin(std::future::ready(result))
+        });
+
+        let mut message_service = MockSystemMessageService::new();
+        let shared = messages.clone();
+        message_service.expect_add_message().returning(move |new| {
+            let result = if let Some(fault) = faults.add_message {
+                Err(fault.happen("message"))
+            } else {
+                shared.lock().unwrap().push((new.source_task.clone(), new.severity, new.message.clone()));
+                Ok(SystemMessage {
+                    id: 1,
+                    source_task: new.source_task,
+                    severity: new.severity,
+                    message: new.message,
+                    created_at: chrono::Utc::now(),
+                })
+            };
+            Box::pin(std::future::ready(result))
+        });
+
+        let event_service = create_event_service(16);
+        let mut events = event_service.subscribe();
+        let pipeline = PipelineServiceImpl::new(
+            Arc::new(repository_service),
+            Arc::new(file_store),
+            Arc::new(formats),
+            create_metadata_service(),
+            event_service,
+            Arc::new(message_service),
+        );
+
+        let result = pipeline.process_job(pending_import(&path)).await;
+
+        let stored = stored.lock().unwrap().clone();
+        let book = book.lock().unwrap().clone();
+        let messages = messages.lock().unwrap().clone();
+        Processed {
+            result,
+            stored,
+            book,
+            messages,
+            incoming_changed: matches!(events.try_recv(), Ok(AppEvent::IncomingChanged)),
+            bookdrop_file: std::fs::read(&path).ok(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_whose_files_are_stored_posts_no_message() {
+        let processed = process_with(Faults::default()).await;
+
+        processed.assert_reviewable();
+        assert_eq!(processed.stored, ["book", "cover", "sidecar"]);
+        assert_eq!(processed.messages, []);
+        assert!(processed.book.has_cover);
+    }
+
+    #[tokio::test]
+    async fn an_import_without_its_book_file_can_be_reviewed_and_the_bookdrop_file_is_trashed() {
+        for fault in [Fault::Error, Fault::Panic] {
+            let processed = process_with(Faults {
+                book_file: Some(fault),
+                ..Faults::default()
+            })
+            .await;
+
+            processed.assert_reviewable();
+            assert_eq!(processed.stored, ["trash", "cover", "sidecar"]);
+            assert_eq!(processed.bookdrop_file, None);
+            assert!(processed.book.has_cover);
+            processed.assert_only_message(&format!(
+                r#""dune.epub" is ready for review, but these could not be stored: book file. {}"#,
+                fault.text("book")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_without_its_cover_can_be_reviewed_and_only_has_cover_changes() {
+        for fault in [Fault::Error, Fault::Panic] {
+            let processed = process_with(Faults {
+                cover: Some(fault),
+                ..Faults::default()
+            })
+            .await;
+
+            processed.assert_reviewable();
+            assert_eq!(processed.stored, ["book", "sidecar"]);
+            assert!(!processed.book.has_cover);
+            assert_eq!(processed.book.description.as_deref(), Some("by the reviewer"));
+            assert_eq!(processed.book.version, 3, "one change by the reviewer, one by the import");
+            processed.assert_only_message(&format!(
+                r#""dune.epub" is ready for review, but these could not be stored: cover. {}"#,
+                fault.text("cover")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_without_its_sidecar_can_be_reviewed() {
+        for fault in [Fault::Error, Fault::Panic] {
+            let processed = process_with(Faults {
+                sidecar: Some(fault),
+                ..Faults::default()
+            })
+            .await;
+
+            processed.assert_reviewable();
+            assert_eq!(processed.stored, ["book", "cover"]);
+            assert!(processed.book.has_cover);
+            processed.assert_only_message(&format!(
+                r#""dune.epub" is ready for review, but these could not be stored: metadata file. {}"#,
+                fault.text("sidecar")
+            ));
+        }
+    }
+
+    /// Nothing that fails after the import can be reviewed makes its job fail.
+    #[tokio::test]
+    async fn one_message_lists_everything_that_could_not_be_stored() {
+        for fault in [Fault::Error, Fault::Panic] {
+            let processed = process_with(Faults {
+                book_file: Some(fault),
+                cover: Some(fault),
+                sidecar: Some(fault),
+                trash: Some(fault),
+                update_book: Some(fault),
+                ..Faults::default()
+            })
+            .await;
+
+            processed.assert_reviewable();
+            assert_eq!(processed.stored, [""; 0]);
+            assert_eq!(processed.bookdrop_file.as_deref(), Some(&b"content"[..]));
+            processed.assert_only_message(&format!(
+                r#""dune.epub" is ready for review, but these could not be stored: book file, cover, metadata file. {}; {}; {}"#,
+                fault.text("book"),
+                fault.text("cover"),
+                fault.text("sidecar")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_can_be_reviewed_even_if_no_message_can_be_posted() {
+        for fault in [Fault::Error, Fault::Panic] {
+            let processed = process_with(Faults {
+                sidecar: Some(Fault::Error),
+                add_message: Some(fault),
+                ..Faults::default()
+            })
+            .await;
+
+            processed.assert_reviewable();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_replaced_the_bookdrop_file_is_not_trashed() {
+        let processed = process_with(Faults {
+            book_file: Some(Fault::Error),
+            replace_file: true,
+            ..Faults::default()
+        })
+        .await;
+
+        processed.assert_reviewable();
+        assert_eq!(processed.stored, ["cover", "sidecar"]);
+        assert_eq!(processed.bookdrop_file.as_deref(), Some(&b"new content"[..]));
+    }
+
+    #[test]
+    fn the_errors_of_missing_parts_are_shortened_as_one_text() {
+        let missing = [("book file", Error::Validation("x".repeat(300))), ("cover", Error::Validation("y".repeat(300)))];
+
+        let text = missing_parts_text(&missing);
+
+        // Each error starts with "Validation error: ", which has 18 characters.
+        let errors = format!("Validation error: {}; Validation error: {}", "x".repeat(300), "y".repeat(162));
+        assert_eq!(errors.len(), 500);
+        assert_eq!(text, format!("is ready for review, but these could not be stored: book file, cover. {errors}"));
     }
 
     // ── image_dimensions: PNG

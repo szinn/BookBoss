@@ -60,7 +60,8 @@ pub trait FileStoreService: Send + Sync {
     async fn backfill_thumbnail(&self, token: BookToken) -> Result<(), Error>;
 
     /// Renames all `{old_slug}.*` files in the book's directory to
-    /// `{new_slug}.*`.
+    /// `{new_slug}.*`. No-op if the book has no directory, because none of its
+    /// files could be stored. Fails if the whole library directory is missing.
     async fn rename_book_files(&self, token: BookToken, old_slug: &str, new_slug: &str) -> Result<(), Error>;
 
     /// Removes the book's entire directory and all its contents.
