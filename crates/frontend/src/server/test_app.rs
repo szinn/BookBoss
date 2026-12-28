@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -17,8 +17,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use axum_session::{SessionConfig, SessionLayer, SessionStore};
-use axum_session_auth::AuthSessionLayer;
+use axum_session::{SessionConfig, SessionStore};
 use bb_core::{
     CoreServices, Error, RepositoryError,
     auth::{AuthService, ForcedPasswordChange, NewSession, OidcLoginOutcome, Session},
@@ -30,8 +29,8 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::server::{
-    AuthSession, AuthUser, BackendSessionPool,
-    session_pool::{auth_config, session_config},
+    AuthSession, BackendSessionPool,
+    session_pool::{session_config, with_session_layers},
 };
 
 /// What `Browser::whoami` returns when nobody is signed in.
@@ -73,7 +72,15 @@ impl TestApp {
     /// cleanup is affected. Expiry cleanup has no such earlier delete, so it
     /// removes nothing.
     pub(crate) async fn with_failing_session_cleanup() -> Self {
-        Self::with_services(|services| services.auth_service = Arc::new(FailingSessionCleanup(services.auth_service.clone()))).await
+        let faults = Arc::new(SessionFaults::default());
+        faults.cleanup.store(true, Ordering::SeqCst);
+        Self::with_services(|services| faults.wrap(services)).await
+    }
+
+    /// An app where `AuthService` calls fail as `faults` says at that moment.
+    /// `config` decides when sessions are saved.
+    pub(crate) async fn with_session_faults(config: SessionConfig, faults: Arc<SessionFaults>) -> Self {
+        Self::build(config, |services| faults.wrap(services)).await
     }
 
     /// An app where the next `UserService::find_by_id` after `fail_next` is set
@@ -101,7 +108,7 @@ impl TestApp {
         let core_services = Arc::get_mut(&mut services).expect("services are not shared yet");
         wrap(core_services);
         let pool = BackendSessionPool::new(services.clone());
-        let store = SessionStore::new(Some(pool.clone()), config).await.unwrap();
+        let store = SessionStore::new(Some(pool), config).await.unwrap();
         let gate = Arc::new(Gate::default());
 
         let router = Router::new()
@@ -111,9 +118,8 @@ impl TestApp {
             .route("/test/held", get(held))
             .with_state(dioxus_server::FullstackState::headless())
             .layer(Extension(services.clone()))
-            .layer(Extension(gate.clone()))
-            .layer(AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(pool)).with_config(auth_config()))
-            .layer(SessionLayer::new(store.clone()));
+            .layer(Extension(gate.clone()));
+        let router = with_session_layers(router, store.clone());
 
         Self { router, store, services, gate }
     }
@@ -163,58 +169,96 @@ impl TestApp {
     }
 }
 
-/// Passes everything on to the real service, except `delete_by_user_id`
-/// and `delete_by_expiry`.
-struct FailingSessionCleanup(Arc<dyn AuthService>);
+fn db_error() -> Error {
+    Error::RepositoryError(RepositoryError::Database("db error".to_owned()))
+}
+
+/// Which `AuthService` calls fail.
+#[derive(Default)]
+pub(crate) struct SessionFaults {
+    /// How many of the next `load` calls fail.
+    pub(crate) loads: AtomicUsize,
+    /// Whether `store` fails.
+    pub(crate) saves: AtomicBool,
+    /// Whether `delete_by_user_id` and `delete_by_expiry` fail.
+    cleanup: AtomicBool,
+}
+
+impl SessionFaults {
+    fn wrap(self: Arc<Self>, services: &mut CoreServices) {
+        let inner = services.auth_service.clone();
+        services.auth_service = Arc::new(FailingAuthService { inner, faults: self });
+    }
+}
+
+/// Passes everything on to the real service, except the calls that `faults`
+/// makes fail.
+struct FailingAuthService {
+    inner: Arc<dyn AuthService>,
+    faults: Arc<SessionFaults>,
+}
 
 #[async_trait::async_trait]
-impl AuthService for FailingSessionCleanup {
+impl AuthService for FailingAuthService {
     async fn count(&self) -> Result<i64, Error> {
-        self.0.count().await
+        self.inner.count().await
     }
 
     async fn store(&self, session: NewSession) -> Result<Session, Error> {
-        self.0.store(session).await
+        if self.faults.saves.load(Ordering::SeqCst) {
+            return Err(db_error());
+        }
+        self.inner.store(session).await
     }
 
     async fn load(&self, id: &str) -> Result<Option<Session>, Error> {
-        self.0.load(id).await
+        let failing = self.faults.loads.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        if failing.is_ok() {
+            return Err(db_error());
+        }
+        self.inner.load(id).await
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
-        self.0.delete_by_id(id).await
+        self.inner.delete_by_id(id).await
     }
 
     async fn exists(&self, id: &str) -> Result<bool, Error> {
-        self.0.exists(id).await
+        self.inner.exists(id).await
     }
 
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error> {
-        Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())))
+        if self.faults.cleanup.load(Ordering::SeqCst) {
+            return Err(db_error());
+        }
+        self.inner.delete_by_expiry().await
     }
 
-    async fn delete_by_user_id(&self, _user_id: UserId) -> Result<Vec<String>, Error> {
-        Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())))
+    async fn delete_by_user_id(&self, user_id: UserId) -> Result<Vec<String>, Error> {
+        if self.faults.cleanup.load(Ordering::SeqCst) {
+            return Err(db_error());
+        }
+        self.inner.delete_by_user_id(user_id).await
     }
 
     async fn delete_all(&self) -> Result<(), Error> {
-        self.0.delete_all().await
+        self.inner.delete_all().await
     }
 
     async fn get_ids(&self) -> Result<Vec<String>, Error> {
-        self.0.get_ids().await
+        self.inner.get_ids().await
     }
 
     async fn is_valid_login(&self, username: &str, password: &str) -> Result<Option<User>, Error> {
-        self.0.is_valid_login(username, password).await
+        self.inner.is_valid_login(username, password).await
     }
 
     async fn complete_forced_password_change(&self, username: &str, current_password: &str, new_password: &str) -> Result<ForcedPasswordChange, Error> {
-        self.0.complete_forced_password_change(username, current_password, new_password).await
+        self.inner.complete_forced_password_change(username, current_password, new_password).await
     }
 
     async fn resolve_oidc_login(&self, identity: OidcIdentity, email: Option<EmailAddress>) -> Result<OidcLoginOutcome, Error> {
-        self.0.resolve_oidc_login(identity, email).await
+        self.inner.resolve_oidc_login(identity, email).await
     }
 }
 
@@ -249,7 +293,7 @@ impl UserService for FailingUserLookup {
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, Error> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
-            return Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())));
+            return Err(db_error());
         }
         self.inner.find_by_id(id).await
     }
@@ -310,6 +354,11 @@ impl Browser {
 
     pub(crate) async fn get(&mut self, app: &TestApp, path: &str) -> String {
         self.send(app, Request::get(path), Body::empty()).await
+    }
+
+    /// Sends a GET request that may fail.
+    pub(crate) async fn try_get(&mut self, app: &TestApp, path: &str) -> (StatusCode, String) {
+        self.try_send(app, Request::get(path), Body::empty()).await
     }
 
     pub(crate) async fn whoami(&mut self, app: &TestApp) -> String {

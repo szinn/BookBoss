@@ -5,9 +5,8 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, Request},
 };
-use axum_session::{SessionLayer, SessionStore};
-use axum_session_auth::AuthSessionLayer;
-use bb_core::{CoreServices, user::UserId};
+use axum_session::SessionStore;
+use bb_core::CoreServices;
 use dioxus::server::DioxusRouterExt;
 use tokio_graceful_shutdown::{IntoSubsystem, SubsystemHandle};
 use tower::ServiceBuilder;
@@ -60,7 +59,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         let backend_pool = BackendSessionPool::new(core_services.clone());
 
         let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
-        let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool.clone()), session_pool::session_config()).await?;
+        let session_store = SessionStore::<BackendSessionPool>::new(Some(backend_pool), session_pool::session_config()).await?;
 
         let middleware = ServiceBuilder::new()
             .layer(CompressionLayer::new())
@@ -79,11 +78,7 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
                     request_id = ?request_id,
                 )
             }))
-            .layer(PropagateRequestIdLayer::new(x_request_id))
-            .layer(SessionLayer::new(session_store))
-            .layer(
-                AuthSessionLayer::<AuthUser, UserId, BackendSessionPool, BackendSessionPool>::new(Some(backend_pool)).with_config(session_pool::auth_config()),
-            );
+            .layer(PropagateRequestIdLayer::new(x_request_id));
 
         let frontend_config = Arc::new(self.config.clone());
         let kobo = kobo::kobo_router(&self.config.base_url, core_services.clone());
@@ -113,8 +108,8 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
         let app_router = app_router
             .layer(Extension(core_services.health_service.clone()))
             .layer(Extension(core_services))
-            .layer(Extension(frontend_config))
-            .layer(middleware);
+            .layer(Extension(frontend_config));
+        let app_router = session_pool::with_session_layers(app_router, session_store).layer(middleware);
 
         let health_handler = || async { axum::http::StatusCode::OK };
         let router = axum::Router::new()
