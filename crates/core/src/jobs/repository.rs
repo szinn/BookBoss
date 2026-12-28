@@ -26,12 +26,18 @@ pub trait JobRepository: Send + Sync {
     /// is empty.
     async fn claim_next(&self, transaction: &dyn Transaction) -> Result<Option<Job>, Error>;
 
-    async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Job, Error>;
+    /// Mark a job as completed. Returns the updated job, or `None` if no row
+    /// has the job's ID and version, because the job was changed elsewhere or
+    /// is gone. Nothing is changed then.
+    async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Option<Job>, Error>;
 
     /// Mark a job as failed. If `attempt < max_attempts`, reschedules with
     /// exponential backoff (`30s * 2^attempt`) and resets status to pending.
     /// Otherwise sets status to failed and preserves the error message.
-    async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Job, Error>;
+    ///
+    /// Returns the updated job, or `None` if no row has the job's ID and
+    /// version, as for [`complete`](Self::complete).
+    async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Option<Job>, Error>;
 
     /// Reset any jobs left in `running` state back to `pending`. Called on
     /// startup to recover from a previous crash. Returns the number of jobs

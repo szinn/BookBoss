@@ -362,6 +362,9 @@ pub fn before_start(core: &Arc<CoreServices>) {
     js.register(handler);
 }
 
+/// How long the job worker waits after a database error before it tries again.
+const WORKER_RETRY_PAUSE: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct CoreSubsystem {
     core_services: Arc<CoreServices>,
@@ -405,6 +408,7 @@ impl CheckedSubsystem for CoreSubsystem {
                 core.repository_service.repository().clone(),
                 core.repository_service.job_repository().clone(),
                 self.poll_interval,
+                WORKER_RETRY_PAUSE,
                 core.event_service.clone(),
             );
             let handle = subsys.start(

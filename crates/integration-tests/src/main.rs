@@ -3,6 +3,7 @@ mod context;
 mod device;
 mod fixtures;
 mod import_job;
+mod job;
 mod library;
 mod pipeline;
 mod reading;

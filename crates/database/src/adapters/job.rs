@@ -36,6 +36,19 @@ fn job_status_to_str(s: &JobStatus) -> &'static str {
     }
 }
 
+/// The most bytes of an error text that are stored.
+const MAX_ERROR_BYTES: usize = 60_000;
+
+/// Makes an error text storable in every database. It can contain text from a
+/// damaged book, and a job whose error can't be saved blocks the queue.
+/// Postgres rejects NUL characters; MySQL and MariaDB reject more than 65,535
+/// bytes.
+fn storable_error(error: &str) -> String {
+    let mut text = error.replace('\0', "");
+    text.truncate(text.floor_char_boundary(MAX_ERROR_BYTES));
+    text
+}
+
 // ── From impl
 // ─────────────────────────────────────────────────────────────────
 
@@ -156,19 +169,24 @@ impl JobRepository for JobRepositoryAdapter {
         }
     }
 
-    async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Job, Error> {
+    async fn complete(&self, transaction: &dyn Transaction, job: Job) -> Result<Option<Job>, Error> {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
         let now = Utc::now();
 
-        prelude::Jobs::update_many()
+        let result = prelude::Jobs::update_many()
             .col_expr(jobs::Column::Status, Expr::value(job_status_to_str(&JobStatus::Completed)))
             .col_expr(jobs::Column::CompletedAt, Expr::value(now.fixed_offset()))
             .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
             .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
             .filter(jobs::Column::Id.eq(job.id))
+            .filter(jobs::Column::Version.eq(job.version))
             .exec(db_tx)
             .await
             .map_err(handle_dberr)?;
+
+        if result.rows_affected == 0 {
+            return Ok(None);
+        }
 
         let updated = prelude::Jobs::find_by_id(job.id)
             .one(db_tx)
@@ -176,14 +194,15 @@ impl JobRepository for JobRepositoryAdapter {
             .map_err(handle_dberr)?
             .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
 
-        Ok(updated.into())
+        Ok(Some(updated.into()))
     }
 
-    async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Job, Error> {
+    async fn fail(&self, transaction: &dyn Transaction, job: Job, error: String) -> Result<Option<Job>, Error> {
         let db_tx = TransactionImpl::get_db_transaction(transaction)?;
         let now = Utc::now();
+        let error = storable_error(&error);
 
-        if job.attempt < job.max_attempts {
+        let result = if job.attempt < job.max_attempts {
             // Reschedule with exponential backoff: 30s * 2^attempt.
             let backoff_secs = 30u64.saturating_mul(1u64 << job.attempt as u32);
             let scheduled_at = now + chrono::Duration::seconds(backoff_secs as i64);
@@ -195,9 +214,10 @@ impl JobRepository for JobRepositoryAdapter {
                 .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
                 .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
                 .filter(jobs::Column::Id.eq(job.id))
+                .filter(jobs::Column::Version.eq(job.version))
                 .exec(db_tx)
                 .await
-                .map_err(handle_dberr)?;
+                .map_err(handle_dberr)?
         } else {
             prelude::Jobs::update_many()
                 .col_expr(jobs::Column::Status, Expr::value("failed"))
@@ -205,9 +225,14 @@ impl JobRepository for JobRepositoryAdapter {
                 .col_expr(jobs::Column::Version, Expr::col(jobs::Column::Version).add(1))
                 .col_expr(jobs::Column::UpdatedAt, Expr::value(now.fixed_offset()))
                 .filter(jobs::Column::Id.eq(job.id))
+                .filter(jobs::Column::Version.eq(job.version))
                 .exec(db_tx)
                 .await
-                .map_err(handle_dberr)?;
+                .map_err(handle_dberr)?
+        };
+
+        if result.rows_affected == 0 {
+            return Ok(None);
         }
 
         let updated = prelude::Jobs::find_by_id(job.id)
@@ -216,7 +241,7 @@ impl JobRepository for JobRepositoryAdapter {
             .map_err(handle_dberr)?
             .ok_or(Error::RepositoryError(RepositoryError::NotFound))?;
 
-        Ok(updated.into())
+        Ok(Some(updated.into()))
     }
 
     async fn count_pending_by_type(&self, transaction: &dyn Transaction, job_type: &str) -> Result<u64, Error> {
@@ -276,14 +301,45 @@ impl JobRepository for JobRepositoryAdapter {
 mod tests {
     use std::sync::Arc;
 
-    use bb_core::{jobs::JobStatus, repository::RepositoryService};
-    use sea_orm::Database;
+    use bb_core::{
+        jobs::{Job, JobStatus},
+        repository::{RepositoryService, Transaction},
+    };
+    use sea_orm::{Database, EntityTrait, ModelTrait};
 
-    use crate::create_repository_service;
+    use super::{MAX_ERROR_BYTES, storable_error};
+    use crate::{
+        create_repository_service,
+        entities::{jobs, prelude},
+        transaction::TransactionImpl,
+    };
 
     async fn setup() -> Arc<RepositoryService> {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         create_repository_service(db).await.unwrap()
+    }
+
+    async fn enqueue_and_claim(svc: &RepositoryService, tx: &dyn Transaction) -> Job {
+        svc.job_repository().enqueue_raw(tx, "test_job", serde_json::json!({}), 0).await.unwrap();
+        svc.job_repository().claim_next(tx).await.unwrap().unwrap()
+    }
+
+    async fn stored(tx: &dyn Transaction, id: i64) -> Option<jobs::Model> {
+        let db_tx = TransactionImpl::get_db_transaction(tx).unwrap();
+        prelude::Jobs::find_by_id(id).one(db_tx).await.unwrap()
+    }
+
+    async fn delete(tx: &dyn Transaction, id: i64) {
+        let db_tx = TransactionImpl::get_db_transaction(tx).unwrap();
+        stored(tx, id).await.unwrap().delete(db_tx).await.unwrap();
+    }
+
+    /// A claimed job, and the same job with its last attempt used up. `fail`
+    /// treats them differently.
+    fn with_and_without_attempts_left(job: &Job) -> [Job; 2] {
+        let mut exhausted = job.clone();
+        exhausted.attempt = exhausted.max_attempts;
+        [job.clone(), exhausted]
     }
 
     // ─── enqueue_raw
@@ -362,9 +418,48 @@ mod tests {
         svc.job_repository().enqueue_raw(&*tx, "test_job", serde_json::json!({}), 0).await.unwrap();
         let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
 
-        let completed = svc.job_repository().complete(&*tx, claimed).await.unwrap();
+        let completed = svc.job_repository().complete(&*tx, claimed).await.unwrap().unwrap();
         assert_eq!(completed.status, JobStatus::Completed);
         assert!(completed.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_complete_increments_version() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let claimed = enqueue_and_claim(&svc, &*tx).await;
+
+        let completed = svc.job_repository().complete(&*tx, claimed.clone()).await.unwrap().unwrap();
+
+        assert_eq!(completed.version, claimed.version + 1);
+        assert_eq!(stored(&*tx, claimed.id).await.unwrap().version, completed.version);
+    }
+
+    #[tokio::test]
+    async fn test_complete_leaves_a_job_changed_elsewhere_alone() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let claimed = enqueue_and_claim(&svc, &*tx).await;
+        svc.job_repository().reset_running_to_pending(&*tx).await.unwrap();
+        let before = stored(&*tx, claimed.id).await.unwrap();
+
+        let completed = svc.job_repository().complete(&*tx, claimed.clone()).await.unwrap();
+
+        assert!(completed.is_none());
+        assert_eq!(stored(&*tx, claimed.id).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn test_complete_returns_none_for_a_deleted_job() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let claimed = enqueue_and_claim(&svc, &*tx).await;
+        delete(&*tx, claimed.id).await;
+
+        let completed = svc.job_repository().complete(&*tx, claimed.clone()).await.unwrap();
+
+        assert!(completed.is_none());
+        assert!(stored(&*tx, claimed.id).await.is_none());
     }
 
     // ─── fail ─────────────────────────────────────────────────────────────────
@@ -378,7 +473,7 @@ mod tests {
         let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
 
         // attempt=1, max_attempts=3 → should reschedule
-        let failed = svc.job_repository().fail(&*tx, claimed, "transient error".to_owned()).await.unwrap();
+        let failed = svc.job_repository().fail(&*tx, claimed, "transient error".to_owned()).await.unwrap().unwrap();
         assert_eq!(failed.status, JobStatus::Pending);
         assert_eq!(failed.error_message.as_deref(), Some("transient error"));
         // scheduled_at should be in the future
@@ -396,9 +491,95 @@ mod tests {
         // Simulate attempt == max_attempts.
         claimed.attempt = claimed.max_attempts;
 
-        let failed = svc.job_repository().fail(&*tx, claimed, "fatal error".to_owned()).await.unwrap();
+        let failed = svc.job_repository().fail(&*tx, claimed, "fatal error".to_owned()).await.unwrap().unwrap();
         assert_eq!(failed.status, JobStatus::Failed);
         assert_eq!(failed.error_message.as_deref(), Some("fatal error"));
+    }
+
+    #[tokio::test]
+    async fn test_fail_increments_version() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let retried = enqueue_and_claim(&svc, &*tx).await;
+        let mut exhausted = enqueue_and_claim(&svc, &*tx).await;
+        exhausted.attempt = exhausted.max_attempts;
+
+        for (job, status) in [(retried, JobStatus::Pending), (exhausted, JobStatus::Failed)] {
+            let failed = svc.job_repository().fail(&*tx, job.clone(), "error".to_owned()).await.unwrap().unwrap();
+
+            assert_eq!(failed.status, status);
+            assert_eq!(failed.version, job.version + 1);
+            assert_eq!(stored(&*tx, job.id).await.unwrap().version, failed.version);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fail_leaves_a_job_changed_elsewhere_alone() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let claimed = enqueue_and_claim(&svc, &*tx).await;
+        svc.job_repository().reset_running_to_pending(&*tx).await.unwrap();
+        let before = stored(&*tx, claimed.id).await.unwrap();
+
+        for job in with_and_without_attempts_left(&claimed) {
+            let failed = svc.job_repository().fail(&*tx, job, "error".to_owned()).await.unwrap();
+
+            assert!(failed.is_none());
+            assert_eq!(stored(&*tx, claimed.id).await.unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fail_returns_none_for_a_deleted_job() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let claimed = enqueue_and_claim(&svc, &*tx).await;
+        delete(&*tx, claimed.id).await;
+
+        for job in with_and_without_attempts_left(&claimed) {
+            let failed = svc.job_repository().fail(&*tx, job, "error".to_owned()).await.unwrap();
+
+            assert!(failed.is_none());
+            assert!(stored(&*tx, claimed.id).await.is_none());
+        }
+    }
+
+    #[test]
+    fn test_storable_error_keeps_normal_text() {
+        let longest = "x".repeat(MAX_ERROR_BYTES);
+        for text in ["", "Validation error: größer\n\tals 日本", &longest] {
+            assert_eq!(storable_error(text), text);
+        }
+    }
+
+    #[test]
+    fn test_storable_error_removes_nul_characters() {
+        assert_eq!(storable_error("\0a\0\0b\0"), "ab");
+    }
+
+    #[test]
+    fn test_storable_error_cuts_long_text_at_a_character_boundary() {
+        // 3 bytes each, so 60,000 is a boundary only without the prefix.
+        let text = "日".repeat(30_000);
+        assert_eq!(storable_error(&text), "日".repeat(20_000));
+        assert_eq!(storable_error(&format!("x{text}")), format!("x{}", "日".repeat(19_999)));
+    }
+
+    #[tokio::test]
+    async fn test_fail_stores_a_storable_error() {
+        let svc = setup().await;
+        let tx = svc.repository().begin().await.unwrap();
+        let retried = enqueue_and_claim(&svc, &*tx).await;
+        let mut exhausted = enqueue_and_claim(&svc, &*tx).await;
+        exhausted.attempt = exhausted.max_attempts;
+        let error = format!("a\0{}", "b".repeat(70_000));
+
+        for job in [retried, exhausted] {
+            svc.job_repository().fail(&*tx, job.clone(), error.clone()).await.unwrap().unwrap();
+
+            let expected = format!("a{}", "b".repeat(MAX_ERROR_BYTES - 1));
+            assert_eq!(stored(&*tx, job.id).await.unwrap().error_message, Some(expected));
+        }
     }
 
     // ─── reset_running_to_pending
@@ -442,7 +623,7 @@ mod tests {
         // Completed job.
         svc.job_repository().enqueue_raw(&*tx, "job_c", serde_json::json!({}), 0).await.unwrap();
         let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
-        svc.job_repository().complete(&*tx, claimed).await.unwrap();
+        svc.job_repository().complete(&*tx, claimed).await.unwrap().unwrap();
 
         let count = svc.job_repository().count_all_pending(&*tx).await.unwrap();
         assert_eq!(count, 2); // pending + running, not completed
@@ -459,7 +640,7 @@ mod tests {
         // Enqueue and complete a job.
         svc.job_repository().enqueue_raw(&*tx, "old_job", serde_json::json!({}), 0).await.unwrap();
         let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
-        svc.job_repository().complete(&*tx, claimed).await.unwrap();
+        svc.job_repository().complete(&*tx, claimed).await.unwrap().unwrap();
 
         // Use a cutoff in the future — everything is "old".
         let cutoff = chrono::Utc::now() + chrono::Duration::hours(1);
@@ -493,7 +674,7 @@ mod tests {
         // Enqueue and complete a job.
         svc.job_repository().enqueue_raw(&*tx, "recent_job", serde_json::json!({}), 0).await.unwrap();
         let claimed = svc.job_repository().claim_next(&*tx).await.unwrap().unwrap();
-        svc.job_repository().complete(&*tx, claimed).await.unwrap();
+        svc.job_repository().complete(&*tx, claimed).await.unwrap().unwrap();
 
         // Cutoff in the past — nothing is old enough.
         let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
