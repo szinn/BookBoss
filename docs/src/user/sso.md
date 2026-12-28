@@ -115,6 +115,9 @@ the login page.
 - If the logs say the account is linked to a different SSO identity, an admin can clear the
   link in **Settings → Users →** edit the user **→ Clear link**. This signs the user out
   everywhere, and their next SSO login relinks the account.
+- An SSO login must finish in the browser that started it, at the same address. Opening
+  `/auth/oidc/start` by hand at an address other than `BOOKBOSS__FRONTEND__BASE_URL` fails. Use
+  the button on the login page, which always starts at the base URL.
 
 **Discovery or token exchange errors**
 

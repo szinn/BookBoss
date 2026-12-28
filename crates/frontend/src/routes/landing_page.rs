@@ -22,6 +22,15 @@ pub(crate) enum LoginOutcome {
     MustChangePassword,
 }
 
+/// What the login page needs to show the SSO button.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SsoConfig {
+    pub label: String,
+    /// Where the sign-in starts. Always at the base URL, because the provider
+    /// returns there and the session cookie belongs to one host name.
+    pub start_url: String,
+}
+
 /// The login a user has just proved, kept in memory while they choose a new
 /// password.
 #[derive(Clone, PartialEq)]
@@ -49,7 +58,7 @@ use {
 /// Doesn't say whether the username or the password was wrong.
 const INVALID_LOGIN: &str = "Invalid username or password";
 
-/// Returns the configured SSO button label when SSO is enabled and
+/// Returns the SSO button's label and address when SSO is enabled and
 /// currently available, `None` otherwise. Attempts OIDC discovery on demand
 /// via [`OidcClientCell::ensure_client`] if it hasn't succeeded yet, so a
 /// recovered IdP is picked up on the next login-page load without
@@ -58,12 +67,15 @@ const INVALID_LOGIN: &str = "Invalid username or password";
     "/api/v1/get_sso_config",
     oidc_cell: Option<axum::Extension<std::sync::Arc<OidcClientCell>>>,
 )]
-pub(crate) async fn get_sso_config() -> Result<Option<String>, ServerFnError> {
+pub(crate) async fn get_sso_config() -> Result<Option<SsoConfig>, ServerFnError> {
     let Some(axum::Extension(cell)) = oidc_cell else {
         return Ok(None);
     };
     if cell.ensure_client().await.is_some() {
-        Ok(Some(cell.config().button_label().to_owned()))
+        Ok(Some(SsoConfig {
+            label: cell.config().button_label().to_owned(),
+            start_url: format!("{}/auth/oidc/start", cell.base_url().trim_end_matches('/')),
+        }))
     } else {
         Ok(None)
     }
@@ -387,7 +399,10 @@ mod tests {
     use serde_json::json;
 
     use super::TemporaryCredentials;
-    use crate::server::test_app::{ANONYMOUS, Browser, TestApp};
+    use crate::server::{
+        fake_provider::FakeProvider,
+        test_app::{ANONYMOUS, Browser, TestApp},
+    };
 
     const TEMPORARY: &str = "Temp0rary-Pass!";
     const NEW: &str = "Brand-New-Pass1!";
@@ -507,6 +522,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, r#""LoggedIn""#);
         assert_eq!(other.whoami(&app).await, "alice");
+    }
+
+    #[tokio::test]
+    async fn sso_button_links_to_the_base_url() {
+        let provider = FakeProvider::healthy("").await;
+
+        for base_url in ["https://books.example.com", "https://books.example.com/"] {
+            let app = TestApp::with_sso(&provider, base_url).await;
+
+            let body = Browser::default().get(&app, "/api/v1/get_sso_config").await;
+
+            let config: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let expected = json!({ "label": "Sign in with SSO", "start_url": "https://books.example.com/auth/oidc/start" });
+            assert_eq!(config, expected, "{base_url}");
+        }
     }
 
     #[test]

@@ -19,10 +19,14 @@ use tower_http::{
 
 use crate::{BookBossFrontend, FrontendConfig, OidcConfig};
 
+#[cfg(test)]
+pub(crate) mod captured_log;
 pub(crate) mod covers;
 pub(crate) mod downloads;
 pub(crate) mod error_chain;
 pub(crate) mod events;
+#[cfg(test)]
+pub(crate) mod fake_provider;
 pub(crate) mod kobo;
 pub(crate) mod koreader;
 pub(crate) mod oidc;

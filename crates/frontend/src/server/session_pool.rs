@@ -219,12 +219,9 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     };
 
     use axum::{
@@ -236,15 +233,17 @@ mod tests {
         routing::get,
     };
     use axum_session::{DatabasePool, Session, SessionLayer};
-    use bb_core::{auth::NewSession, types::Capability, user::User};
+    use bb_core::{types::Capability, user::User};
     use chrono::{Duration, Utc};
     use serde_json::json;
     use tokio::task::JoinSet;
     use tower::ServiceExt;
-    use tracing::subscriber::DefaultGuard;
 
     use super::{BackendSessionPool, refuse_failed_load, session_config, session_user_id};
-    use crate::server::test_app::{ANONYMOUS, Browser, SessionFaults, TestApp};
+    use crate::server::{
+        captured_log::capture_log,
+        test_app::{ANONYMOUS, Browser, SessionFaults, TestApp},
+    };
 
     /// Calls the admin user-list server function.
     async fn list_users(browser: &mut Browser, app: &TestApp) -> (StatusCode, String) {
@@ -311,26 +310,11 @@ mod tests {
         assert_eq!(browser.whoami(&app).await, "bob");
     }
 
-    /// Signs `user` in, then leaves the session as it would be after a restart
-    /// that follows its expiry: the row's date has passed and nothing is in
-    /// memory. Returns the browser and the session's ID.
-    async fn sign_in_and_expire(app: &TestApp, user: &User) -> (Browser, String) {
-        let browser = app.sign_in(user).await;
-        let id = app.session_ids().await.remove(0);
-        let session = app.services.auth_service.load(&id).await.unwrap().unwrap();
-        let expired = NewSession::new(&id, session.session, Utc::now() - Duration::days(1))
-            .unwrap()
-            .with_user_id(Some(user.id));
-        app.services.auth_service.store(expired).await.unwrap();
-        app.store.force_memory_remove_session(id.clone()).unwrap();
-        (browser, id)
-    }
-
     #[tokio::test]
     async fn expired_session_is_anonymous() {
         let app = TestApp::with_production_session_saving().await;
         let bob = app.add_linked_user("bob", &[]).await;
-        let (mut browser, _) = sign_in_and_expire(&app, &bob).await;
+        let (mut browser, _) = app.sign_in_and_expire(&bob).await;
 
         assert_eq!(browser.whoami(&app).await, ANONYMOUS);
         assert_eq!(browser.whoami(&app).await, ANONYMOUS);
@@ -344,7 +328,7 @@ mod tests {
     async fn signing_in_with_an_expired_session_gives_a_new_id() {
         let app = TestApp::with_production_session_saving().await;
         let bob = app.add_linked_user("bob", &[]).await;
-        let (mut browser, expired_id) = sign_in_and_expire(&app, &bob).await;
+        let (mut browser, expired_id) = app.sign_in_and_expire(&bob).await;
 
         browser.get(&app, &format!("/test/login/{}", bob.id)).await;
 
@@ -352,34 +336,6 @@ mod tests {
         let ids = app.services.auth_service.delete_by_user_id(bob.id).await.unwrap();
         assert_eq!(ids.len(), 1);
         assert_ne!(ids[0], expired_id);
-    }
-
-    /// Collects what is logged while it is the writer of a subscriber.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Log {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(buf)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Log {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
-    /// Collects what this thread logs until the guard is dropped.
-    fn capture_log() -> (Log, DefaultGuard) {
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
-        (log, tracing::subscriber::set_default(subscriber))
     }
 
     /// An error would end `axum_session`'s cleanup loop until the next restart.

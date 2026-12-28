@@ -24,12 +24,15 @@ use bb_core::{
     types::{Capability, EmailAddress},
     user::{NewUser, OidcIdentity, User, UserId, UserService, UserToken},
 };
+use chrono::{Duration, Utc};
 use dioxus::server::DioxusRouterExt;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::server::{
-    AuthSession, BackendSessionPool,
+    AuthSession, BackendSessionPool, OidcClientCell,
+    fake_provider::{FakeProvider, config_for},
+    oidc::oidc_router,
     session_pool::{session_config, with_session_layers},
 };
 
@@ -52,7 +55,8 @@ pub(crate) struct TestApp {
 }
 
 impl TestApp {
-    /// The password of users added with `add_linked_user`.
+    /// The password of users added with `add_linked_user` and
+    /// `add_unlinked_user`.
     pub(crate) const PASSWORD: &str = "Passw0rd!";
 
     pub(crate) async fn new() -> Self {
@@ -63,7 +67,14 @@ impl TestApp {
     /// on every response, so that any session left in memory is certain to come
     /// back.
     pub(crate) async fn with_production_session_saving() -> Self {
-        Self::build(session_config(), |_| {}).await
+        Self::build(session_config(), None, |_| {}).await
+    }
+
+    /// An app at `base_url` with SSO through `provider`. It saves sessions only
+    /// when production would.
+    pub(crate) async fn with_sso(provider: &FakeProvider, base_url: &str) -> Self {
+        let oidc_cell = OidcClientCell::new(config_for(&provider.base), base_url.to_owned());
+        Self::build(session_config(), Some(oidc_cell), |_| {}).await
     }
 
     /// An app where `AuthService::delete_by_user_id` and `delete_by_expiry`
@@ -80,7 +91,7 @@ impl TestApp {
     /// An app where `AuthService` calls fail as `faults` says at that moment.
     /// `config` decides when sessions are saved.
     pub(crate) async fn with_session_faults(config: SessionConfig, faults: Arc<SessionFaults>) -> Self {
-        Self::build(config, |services| faults.wrap(services)).await
+        Self::build(config, None, |services| faults.wrap(services)).await
     }
 
     /// An app where the next `UserService::find_by_id` after `fail_next` is set
@@ -94,10 +105,10 @@ impl TestApp {
     }
 
     async fn with_services(wrap: impl FnOnce(&mut CoreServices)) -> Self {
-        Self::build(session_config().with_always_save(true), wrap).await
+        Self::build(session_config().with_always_save(true), None, wrap).await
     }
 
-    async fn build(config: SessionConfig, wrap: impl FnOnce(&mut CoreServices)) -> Self {
+    async fn build(config: SessionConfig, oidc_cell: Option<OidcClientCell>, wrap: impl FnOnce(&mut CoreServices)) -> Self {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let repository_service = bb_database::create_repository_service(db).await.unwrap();
         let external = bb_core::test_support::default_external_services_builder()
@@ -111,14 +122,16 @@ impl TestApp {
         let store = SessionStore::new(Some(pool), config).await.unwrap();
         let gate = Arc::new(Gate::default());
 
-        let router = Router::new()
+        let mut router = Router::new()
             .register_server_functions()
             .route("/test/login/{id}", get(login))
             .route("/test/whoami", get(whoami))
             .route("/test/held", get(held))
-            .with_state(dioxus_server::FullstackState::headless())
-            .layer(Extension(services.clone()))
-            .layer(Extension(gate.clone()));
+            .with_state(dioxus_server::FullstackState::headless());
+        if let Some(cell) = oidc_cell {
+            router = router.merge(oidc_router()).layer(Extension(Arc::new(cell)));
+        }
+        let router = router.layer(Extension(services.clone())).layer(Extension(gate.clone()));
         let router = with_session_layers(router, store.clone());
 
         Self { router, store, services, gate }
@@ -126,17 +139,25 @@ impl TestApp {
 
     /// Adds a user who is linked to an SSO identity.
     pub(crate) async fn add_linked_user(&self, username: &str, capabilities: &[Capability]) -> User {
-        let email = format!("{username}@example.com");
-        let capabilities: HashSet<Capability> = capabilities.iter().copied().collect();
-        let user = NewUser::new(username, Self::PASSWORD, &email, capabilities, username, false).unwrap();
-        let user = self.services.user_service.add_user(user).await.unwrap();
+        let user = self.add_unlinked_user(username, capabilities).await;
         let identity = OidcIdentity {
             issuer: "https://idp.example.com".to_owned(),
             subject: username.to_owned(),
         };
-        let email = EmailAddress::new(email).unwrap();
-        self.services.auth_service.resolve_oidc_login(identity, Some(email)).await.unwrap();
+        self.services
+            .auth_service
+            .resolve_oidc_login(identity, Some(user.email_address.clone()))
+            .await
+            .unwrap();
         self.find_user(user.id).await
+    }
+
+    /// Adds a user who has never signed in with SSO.
+    pub(crate) async fn add_unlinked_user(&self, username: &str, capabilities: &[Capability]) -> User {
+        let email = format!("{username}@example.com");
+        let capabilities: HashSet<Capability> = capabilities.iter().copied().collect();
+        let user = NewUser::new(username, Self::PASSWORD, &email, capabilities, username, false).unwrap();
+        self.services.user_service.add_user(user).await.unwrap()
     }
 
     /// Adds a user who must change their password when they next log in.
@@ -157,6 +178,21 @@ impl TestApp {
         browser.get(self, &format!("/test/login/{}", user.id)).await;
         assert_eq!(browser.whoami(self).await, user.username);
         browser
+    }
+
+    /// Signs `user` in, then leaves the session as it would be after a restart
+    /// that follows its expiry: the row's date has passed and nothing is in
+    /// memory. Returns the browser and the session's ID.
+    pub(crate) async fn sign_in_and_expire(&self, user: &User) -> (Browser, String) {
+        let browser = self.sign_in(user).await;
+        let id = self.session_ids().await.remove(0);
+        let session = self.services.auth_service.load(&id).await.unwrap().unwrap();
+        let expired = NewSession::new(&id, session.session, Utc::now() - Duration::days(1))
+            .unwrap()
+            .with_user_id(Some(user.id));
+        self.services.auth_service.store(expired).await.unwrap();
+        self.store.force_memory_remove_session(id.clone()).unwrap();
+        (browser, id)
     }
 
     pub(crate) async fn session_ids(&self) -> Vec<String> {
@@ -339,6 +375,14 @@ impl Browser {
     }
 
     async fn try_send(&mut self, app: &TestApp, request: axum::http::request::Builder, body: Body) -> (StatusCode, String) {
+        let response = self.exchange(app, request, body).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// Sends a request with the cookies, and keeps those in the response.
+    async fn exchange(&mut self, app: &TestApp, request: axum::http::request::Builder, body: Body) -> Response {
         let cookies: Vec<String> = self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
         let request: Request<Body> = request.header(header::COOKIE, cookies.join("; ")).body(body).unwrap();
         let response: Response = app.router.clone().oneshot(request).await.unwrap();
@@ -347,9 +391,7 @@ impl Browser {
             self.cookies.retain(|(n, _)| n != name);
             self.cookies.push((name.to_owned(), value.to_owned()));
         }
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        response
     }
 
     pub(crate) async fn get(&mut self, app: &TestApp, path: &str) -> String {
@@ -359,6 +401,20 @@ impl Browser {
     /// Sends a GET request that may fail.
     pub(crate) async fn try_get(&mut self, app: &TestApp, path: &str) -> (StatusCode, String) {
         self.try_send(app, Request::get(path), Body::empty()).await
+    }
+
+    /// Sends a GET request that must be answered with a redirect, and returns
+    /// its `Location`.
+    pub(crate) async fn get_redirect(&mut self, app: &TestApp, path: &str) -> String {
+        let response = self.exchange(app, Request::get(path), Body::empty()).await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+        response.headers()[header::LOCATION].to_str().unwrap().to_owned()
+    }
+
+    /// The ID in the session cookie.
+    pub(crate) fn session_id(&self) -> &str {
+        let (_, id) = self.cookies.iter().find(|(name, _)| name == "session").expect("a session cookie");
+        id
     }
 
     pub(crate) async fn whoami(&mut self, app: &TestApp) -> String {
