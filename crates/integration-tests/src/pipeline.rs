@@ -50,7 +50,7 @@ fn minimal_edit(title: &str, author: &str) -> BookEdit {
 async fn process_job_transitions_to_needs_review() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_needs_review").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_needs_review").await;
 
     let updated = svc.pipeline_service.process_job(job).await.unwrap();
 
@@ -62,7 +62,7 @@ async fn process_job_transitions_to_needs_review() {
 async fn process_job_creates_book_with_incoming_status() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_incoming").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_incoming").await;
 
     let updated = svc.pipeline_service.process_job(job).await.unwrap();
 
@@ -76,7 +76,7 @@ async fn process_job_creates_book_with_incoming_status() {
 async fn process_job_creates_author_from_metadata() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_author_created").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_author_created").await;
 
     let updated = svc.pipeline_service.process_job(job).await.unwrap();
 
@@ -114,7 +114,7 @@ async fn process_job_dedupes_duplicate_authors() {
     };
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, metadata);
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_duplicate_authors").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_duplicate_authors").await;
 
     let updated = svc
         .pipeline_service
@@ -146,7 +146,7 @@ async fn process_job_dedupes_case_variant_genres() {
     };
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, metadata);
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_duplicate_genres").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_duplicate_genres").await;
 
     let updated = svc
         .pipeline_service
@@ -180,12 +180,12 @@ async fn process_job_deduplicates_existing_file() {
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
 
     // First import — succeeds and writes a book_file with this hash
-    let job1 = fixtures::insert_import_job(&ctx.repos, "hash_dup").await;
+    let (job1, _dir1) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_dup").await;
     let updated1 = svc.pipeline_service.process_job(job1).await.unwrap();
     assert_eq!(updated1.status, ImportStatus::NeedsReview);
 
     // Second import of the same file hash — must be rejected as a duplicate
-    let job2 = fixtures::insert_import_job(&ctx.repos, "hash_dup").await;
+    let (job2, _dir2) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_dup").await;
     let updated2 = svc.pipeline_service.process_job(job2).await.unwrap();
     assert_eq!(updated2.status, ImportStatus::Rejected);
     assert!(updated2.error_message.as_deref().unwrap_or("").contains("already exists"));
@@ -197,13 +197,13 @@ async fn process_job_uses_filename_as_fallback_title() {
     // Extractor returns no title — pipeline should fall back to the filename
     // stem
     let svc = fixtures::pipeline_services(&ctx, ExtractedMetadata::default());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_no_title").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_no_title").await;
 
     let updated = svc.pipeline_service.process_job(job).await.unwrap();
 
     let book_id = updated.candidate_book_id.expect("candidate_book_id set");
     let book = fixtures::find_book_by_id(&ctx.repos, book_id).await.expect("book found");
-    // file_path is "/watch/hash_no_title.epub" → stem is "hash_no_title"
+    // The file is "hash_no_title.epub" → stem is "hash_no_title"
     assert_eq!(book.title, "hash_no_title");
 }
 
@@ -214,7 +214,7 @@ async fn process_job_uses_filename_as_fallback_title() {
 async fn reject_job_removes_candidate_book() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_reject_book").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_reject_book").await;
     let job = svc.pipeline_service.process_job(job).await.unwrap();
     let book_id = job.candidate_book_id.expect("candidate_book_id set");
     let book = fixtures::find_book_by_id(&ctx.repos, book_id).await.expect("book exists");
@@ -229,7 +229,7 @@ async fn reject_job_removes_candidate_book() {
 async fn reject_job_removes_import_job() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_reject_job").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_reject_job").await;
     let job = svc.pipeline_service.process_job(job).await.unwrap();
     let job_id = job.id;
 
@@ -243,7 +243,7 @@ async fn reject_job_removes_import_job() {
 async fn reject_job_removes_orphan_author() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_reject_orphan").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_reject_orphan").await;
     let job = svc.pipeline_service.process_job(job).await.unwrap();
 
     svc.collection_service.reject_book(job.token).await.unwrap();
@@ -290,7 +290,7 @@ async fn reject_job_fails_for_unknown_token() {
 async fn approve_job_transitions_book_to_available() {
     let ctx = setup().await;
     let svc = fixtures::pipeline_services(&ctx, stub_metadata());
-    let job = fixtures::insert_import_job(&ctx.repos, "hash_approve_available").await;
+    let (job, _dir) = fixtures::insert_import_job_with_file(&ctx.repos, "hash_approve_available").await;
     let job = svc.pipeline_service.process_job(job).await.unwrap();
     let book_id = job.candidate_book_id.expect("candidate_book_id set");
     let book = fixtures::find_book_by_id(&ctx.repos, book_id).await.expect("book exists");

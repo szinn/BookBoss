@@ -28,7 +28,9 @@ use bb_core::{
     storage::{BookSidecar, FileStoreService},
     user::{NewUser, User},
 };
+use bb_utils::hash::hash_bytes;
 use chrono::Utc;
+use tempfile::TempDir;
 
 // ── Silent library store
 // ──────────────────────────────────────────────────────
@@ -287,18 +289,32 @@ pub async fn link_book_author(repos: &RepositoryService, book_id: BookId, author
     .expect("link_book_author fixture failed");
 }
 
+/// Inserts an import job whose file doesn't exist.
 pub async fn insert_import_job(repos: &RepositoryService, file_hash: &str) -> ImportJob {
+    insert_import_job_for(repos, format!("/watch/{file_hash}.epub"), file_hash.to_owned()).await
+}
+
+/// Inserts an import job that the pipeline can process. Its file is
+/// `{name}.epub` in the returned directory, and `name` is also the content, so
+/// that jobs with the same name have the same hash.
+pub async fn insert_import_job_with_file(repos: &RepositoryService, name: &str) -> (ImportJob, TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(format!("{name}.epub"));
+    std::fs::write(&path, name).expect("write file");
+    let job = insert_import_job_for(repos, path.to_string_lossy().into_owned(), hash_bytes(name.as_bytes())).await;
+    (job, dir)
+}
+
+async fn insert_import_job_for(repos: &RepositoryService, file_path: String, file_hash: String) -> ImportJob {
     let job_repo = repos.import_job_repository().clone();
-    let file_hash = file_hash.to_owned();
     transaction(&**repos.repository(), |tx| {
         let job_repo = job_repo.clone();
-        let file_hash = file_hash.clone();
         Box::pin(async move {
             job_repo
                 .add_job(
                     tx,
                     NewImportJob {
-                        file_path: format!("/watch/{file_hash}.epub"),
+                        file_path,
                         file_hash,
                         file_format: bb_core::book::FileFormat::Epub,
                         detected_at: Utc::now(),

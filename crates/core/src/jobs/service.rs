@@ -50,6 +50,14 @@ pub trait JobService: Send + Sync {
     /// Returns an error if no handler is registered for the given type, or if
     /// the handler itself fails.
     async fn dispatch(&self, job_type: &str, payload: serde_json::Value) -> Result<(), Error>;
+
+    /// Look up the handler for `job_type` and tell it that the job with
+    /// `payload` has failed for good, see
+    /// [`JobHandler::on_failed`](super::JobHandler::on_failed).
+    ///
+    /// Returns an error if no handler is registered for the given type, or if
+    /// the handler itself fails.
+    async fn dispatch_failed(&self, job_type: &str, payload: serde_json::Value, error: &str) -> Result<(), Error>;
 }
 
 /// Extension methods on [`JobService`] for typed enqueueing and registration.
@@ -97,6 +105,14 @@ impl JobServiceImpl {
             repository_service,
             handlers: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn handler(&self, job_type: &str) -> Result<Arc<dyn ErasedJobHandler>, Error> {
+        let handlers = self.handlers.read().expect("handler lock poisoned");
+        handlers
+            .get(job_type)
+            .cloned()
+            .ok_or_else(|| Error::Infrastructure(format!("no handler registered for job type '{job_type}'")))
     }
 }
 
@@ -157,14 +173,11 @@ impl JobService for JobServiceImpl {
     }
 
     async fn dispatch(&self, job_type: &str, payload: serde_json::Value) -> Result<(), Error> {
-        let handler = {
-            let handlers = self.handlers.read().expect("handler lock poisoned");
-            handlers
-                .get(job_type)
-                .ok_or_else(|| Error::Infrastructure(format!("no handler registered for job type '{job_type}'")))?
-                .clone()
-        };
-        handler.handle(payload).await
+        self.handler(job_type)?.handle(payload).await
+    }
+
+    async fn dispatch_failed(&self, job_type: &str, payload: serde_json::Value, error: &str) -> Result<(), Error> {
+        self.handler(job_type)?.on_failed(payload, error).await
     }
 }
 
@@ -246,6 +259,8 @@ mod tests {
         svc.register_handler("test.job".to_string(), Arc::new(TestHandler));
 
         svc.dispatch("test.job", serde_json::json!({})).await.unwrap();
+        // The handler has no `on_failed` of its own.
+        svc.dispatch_failed("test.job", serde_json::json!({}), "simulated").await.unwrap();
     }
 
     #[tokio::test]
@@ -254,6 +269,9 @@ mod tests {
         let svc = create_service(mock);
 
         let result = svc.dispatch("unknown.job", serde_json::json!({})).await;
+        assert!(result.is_err());
+
+        let result = svc.dispatch_failed("unknown.job", serde_json::json!({}), "simulated").await;
         assert!(result.is_err());
     }
 

@@ -6,7 +6,7 @@ use crate::{
     Error,
     catch_panic::catch_panic,
     event::EventService,
-    jobs::{Job, JobRepository, JobService},
+    jobs::{Job, JobRepository, JobService, JobStatus},
     repository::{Repository, transaction},
 };
 
@@ -46,6 +46,16 @@ enum JobResult {
     Failed { message: String },
 }
 
+/// How saving a job's result ended.
+enum SaveOutcome {
+    /// It was saved. Contains the job as it is now.
+    Saved(Job),
+    /// The job was changed elsewhere, so the result was dropped.
+    Dropped,
+    /// Shutdown ended the tries.
+    ShutDown,
+}
+
 impl JobWorker {
     /// Waits before a database action is tried again. Ends at once when
     /// shutdown is requested.
@@ -76,25 +86,25 @@ impl JobWorker {
 
     /// Saves a job's result. Tries at least once, and after any error waits and
     /// tries again until shutdown is requested. The result is dropped if the
-    /// job was changed elsewhere. Returns `false` if shutdown ended the tries.
-    async fn save_result(&self, subsys: &SubsystemHandle, job: &Job, result: &JobResult) -> bool {
+    /// job was changed elsewhere.
+    async fn save_result(&self, subsys: &SubsystemHandle, job: &Job, result: &JobResult) -> SaveOutcome {
         let action = match result {
             JobResult::Completed => "complete",
             JobResult::Failed { .. } => "fail",
         };
         loop {
             match self.try_save_result(job.clone(), result.clone()).await {
-                Ok(Some(_)) => return true,
+                Ok(Some(saved)) => return SaveOutcome::Saved(saved),
                 // Or an earlier try worked although it reported an error, for
                 // example because the reply to its commit was lost.
                 Ok(None) => {
                     tracing::warn!(job_type = job.job_type, job_id = job.id, "job was changed elsewhere; its result was dropped");
-                    return true;
+                    return SaveOutcome::Dropped;
                 }
                 Err(e) => self.pause_after_error(subsys, action, &e).await,
             }
             if subsys.is_shutdown_requested() {
-                return false;
+                return SaveOutcome::ShutDown;
             }
         }
     }
@@ -110,6 +120,15 @@ impl JobWorker {
             })
         })
         .await
+    }
+
+    /// Tells the handler that a job has failed for good. The job's result is
+    /// saved already, so an error or a panic here is only logged.
+    async fn tell_handler(&self, job: Job, message: &str) {
+        let told = catch_panic(async { self.job_service.dispatch_failed(&job.job_type, job.payload, message).await }).await;
+        if let Err(e) = told {
+            tracing::error!(job_type = job.job_type, job_id = job.id, error = %e, "could not handle that a job failed for good");
+        }
     }
 }
 
@@ -177,12 +196,19 @@ impl IntoSubsystem<Error> for JobWorker {
                                         JobResult::Failed { message: e.to_string() }
                                     }
                                 };
-                                if !self.save_result(subsys, &job, &result).await {
+                                let outcome = self.save_result(subsys, &job, &result).await;
+                                if matches!(outcome, SaveOutcome::ShutDown) {
                                     continue;
                                 }
                                 // Also if the result was dropped, because the
                                 // queue has changed.
                                 self.event_service.notify_jobs_changed();
+
+                                if let (SaveOutcome::Saved(saved), JobResult::Failed { message }) = (outcome, result)
+                                    && saved.status == JobStatus::Failed
+                                {
+                                    self.tell_handler(saved, &message).await;
+                                }
                             }
                         } // end match job
                     } // end if counter == 0
@@ -330,13 +356,32 @@ mod tests {
         saves: Vec<SaveCall>,
         claims: usize,
         logs: Vec<String>,
+        /// The error texts with which the handler was told that the job failed
+        /// for good.
+        failed_for_good: Vec<String>,
         jobs_changed_events: usize,
         elapsed: Duration,
     }
 
-    /// Runs one job, whose handler must be called once and returns `result`.
-    /// Each try to save returns the next of `saves`. Needs paused time.
+    /// Runs the first attempt of a job, see [`run_attempt`].
     async fn run_job(result: Result<(), Error>, saves: Vec<Save>, shutdown: Shutdown) -> Outcome {
+        run_attempt(1, result, saves, shutdown).await
+    }
+
+    /// The job as the repository's `fail` returns it.
+    fn failed_job(job: Job) -> Job {
+        let status = if job.attempt < job.max_attempts {
+            JobStatus::Pending
+        } else {
+            JobStatus::Failed
+        };
+        Job { status, ..job }
+    }
+
+    /// Runs one attempt of three of a job, whose handler must be called once
+    /// and returns `result`. Each try to save returns the next of `saves`.
+    /// Needs paused time.
+    async fn run_attempt(attempt: i16, result: Result<(), Error>, saves: Vec<Save>, shutdown: Shutdown) -> Outcome {
         let logs = Logs::default();
         let _guard = tracing::subscriber::set_default(logs.clone());
 
@@ -345,6 +390,13 @@ mod tests {
             .expect_dispatch()
             .times(1)
             .returning(move |_, _| Box::pin(std::future::ready(result.clone())));
+        let failed_for_good = Arc::new(Mutex::new(vec![]));
+        let told = failed_for_good.clone();
+        service.expect_dispatch_failed().returning(move |job_type, _, error| {
+            assert_eq!(job_type, "test_job");
+            told.lock().unwrap().push(error.to_owned());
+            Box::pin(std::future::ready(Ok(())))
+        });
 
         let done = Arc::new(Notify::new());
         let calls = Arc::new(Mutex::new(vec![]));
@@ -369,7 +421,7 @@ mod tests {
         let mut jobs = MockJobRepository::new();
         jobs.expect_reset_running_to_pending().returning(|_| Box::pin(std::future::ready(Ok(0))));
         let (claimed, counted) = (done.clone(), claims.clone());
-        let mut job = Some(claimed_job());
+        let mut job = Some(Job { attempt, ..claimed_job() });
         jobs.expect_claim_next().returning(move |_| {
             *counted.lock().unwrap() += 1;
             let job = job.take();
@@ -380,7 +432,7 @@ mod tests {
         });
         let complete = save.clone();
         jobs.expect_complete().returning(move |_, job| complete("complete", job, None));
-        jobs.expect_fail().returning(move |_, job, error| save("fail", job, Some(error)));
+        jobs.expect_fail().returning(move |_, job, error| save("fail", failed_job(job), Some(error)));
 
         let events = create_event_service(16);
         let mut received = events.subscribe();
@@ -397,10 +449,12 @@ mod tests {
         let jobs_changed_events = count_jobs_changed(&mut received);
         let saves = calls.lock().unwrap().clone();
         let claims = *claims.lock().unwrap();
+        let failed_for_good = failed_for_good.lock().unwrap().clone();
         Outcome {
             saves,
             claims,
             logs: logs.about_saving(),
+            failed_for_good,
             jobs_changed_events,
             elapsed,
         }
@@ -527,6 +581,96 @@ mod tests {
         }
     }
 
+    // ─── A job that fails for good ───────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn the_handler_is_told_once_when_the_last_failed_attempt_is_saved() {
+        let saves_after_an_error = vec![Save::fails(RepositoryError::Busy("locked".into())), Save::Works];
+        for saves in [vec![Save::Works], saves_after_an_error] {
+            let failure = Err(Error::Infrastructure("simulated".into()));
+
+            let outcome = run_attempt(3, failure, saves, Shutdown::AtNextClaim).await;
+
+            assert_eq!(outcome.failed_for_good, ["Infrastructure error: simulated"]);
+            assert_eq!(outcome.jobs_changed_events, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_handler_is_not_told_if_the_job_did_not_fail_for_good() {
+        let failure = || Err(Error::Infrastructure("simulated".into()));
+        let busy = || Save::fails(RepositoryError::Busy("locked".into()));
+        for (case, attempt, result, save, shutdown) in [
+            ("first attempt", 1, failure(), Save::Works, Shutdown::AtNextClaim),
+            ("second attempt", 2, failure(), Save::Works, Shutdown::AtNextClaim),
+            ("success", 3, Ok(()), Save::Works, Shutdown::AtNextClaim),
+            ("changed elsewhere", 3, failure(), Save::NoMatch, Shutdown::AtNextClaim),
+            ("not saved before shutdown", 3, failure(), busy(), Shutdown::AfterFirstError),
+        ] {
+            let outcome = run_attempt(attempt, result, vec![save], shutdown).await;
+
+            assert_eq!(outcome.failed_for_good, [""; 0], "{case}");
+        }
+    }
+
+    /// Fails each job, and then does in `on_failed` what the payload says.
+    struct FailingHandler;
+
+    impl JobHandler for FailingHandler {
+        const JOB_TYPE: &'static str = "test_job";
+        const DISPLAY_NAME: &'static str = "Failing";
+        type Payload = String;
+
+        fn handle(&self, _: String) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(Err(Error::Validation("simulated".into())))
+        }
+
+        // Not an async fn, which can't panic before its future exists.
+        fn on_failed(&self, payload: String, _: &str) -> impl Future<Output = Result<(), Error>> + Send {
+            assert!(payload != "panic", "in on_failed");
+            std::future::ready(Err(Error::Validation("in on_failed".into())))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_to_tell_the_handler_is_logged_and_the_next_job_runs() {
+        for (payload, attempt_error, expected) in [
+            ("error".into(), "Validation error: simulated", "Validation error: in on_failed"),
+            (
+                "panic".into(),
+                "Validation error: simulated",
+                "Infrastructure error: the job crashed: in on_failed",
+            ),
+            (
+                serde_json::json!(7),
+                "Infrastructure error: job payload deserialize failed: invalid type: integer `7`, expected a string",
+                "Infrastructure error: job payload deserialize failed: invalid type: integer `7`, expected a string",
+            ),
+        ] {
+            let logs = Logs::default();
+            let _guard = tracing::subscriber::set_default(logs.clone());
+            let service = create_job_service(Arc::new(default_repository_service_builder().build().expect("all fields provided")));
+            service.register(FailingHandler);
+            let last_attempt = Job {
+                payload,
+                attempt: 3,
+                ..claimed_job()
+            };
+            let next = Job {
+                id: 2,
+                payload: "error".into(),
+                ..claimed_job()
+            };
+
+            let saves = run_queue(service, [last_attempt, next]).await;
+
+            let next_error = "Validation error: simulated".to_owned();
+            assert_eq!(saves, [(1, 3, Some(attempt_error.to_owned())), (2, 1, Some(next_error))]);
+            let line = format!("ERROR could not handle that a job failed for good job_type=\"test_job\" job_id=1 error={expected}");
+            assert_eq!(logs.about_saving(), [line]);
+        }
+    }
+
     // ─── A job that panics ───────────────────────────────────────────────────
 
     /// Panics if its payload says so, before it returns its future.
@@ -586,7 +730,7 @@ mod tests {
         let failed = saves.clone();
         jobs.expect_fail().returning(move |_, job, error| {
             failed.lock().unwrap().push((job.id, job.attempt, Some(error)));
-            Box::pin(std::future::ready(Ok(Some(job))))
+            Box::pin(std::future::ready(Ok(Some(failed_job(job)))))
         });
         let completed = saves.clone();
         jobs.expect_complete().returning(move |_, job| {
@@ -621,6 +765,7 @@ mod tests {
             let _guard = tracing::subscriber::set_default(logs.clone());
             let mut service = MockJobService::new();
             service.expect_dispatch().returning(move |_, _| Box::pin(async move { fail() }));
+            service.expect_dispatch_failed().returning(|_, _, _| Box::pin(std::future::ready(Ok(()))));
 
             run_queue(Arc::new(service), [1, 2, 3].map(|attempt| Job { attempt, ..claimed_job() })).await;
 

@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use bb_utils::{
+    hash::hash_file,
     similarity::{author_similarity, combined_score, title_similarity},
     string::normalize_name,
 };
@@ -27,6 +28,9 @@ pub trait PipelineService: Send + Sync {
     ///
     /// Returns the updated import job with `NeedsReview` status and
     /// `candidate_book_id` set, or `Rejected` if the file is a duplicate.
+    ///
+    /// After an error the import job is `Pending` with the error's text, so
+    /// that it can be processed again.
     async fn process_job(&self, job: ImportJob) -> Result<ImportJob, Error>;
 
     /// Returns the human-readable names of all configured metadata providers,
@@ -162,15 +166,15 @@ impl PipelineService for PipelineServiceImpl {
         }
 
         let job_id = job.id;
-        // A panic must also leave the import job in Error.
+        // After a panic too, the next attempt must be able to run.
         match catch_panic(self.process_job_inner(job)).await {
             Ok(job) => Ok(job),
             Err(e) => {
-                // Best-effort: reset the import job to Error so it is not left
-                // permanently stuck in Extracting or Identifying. Any secondary
-                // failure here is logged and swallowed — we still return the
-                // original error to the caller.
-                self.try_mark_import_job_error(job_id, e.to_string()).await;
+                // Best-effort: reset the import job to Pending, or the next
+                // attempt would skip it. Any secondary failure here is logged
+                // and swallowed — we still return the original error to the
+                // caller.
+                self.try_reset_import_job(job_id, e.to_string()).await;
                 Err(e)
             }
         }
@@ -221,13 +225,21 @@ impl PipelineServiceImpl {
         // ──────────────────────────
         let path: PathBuf = job.file_path.clone().into();
 
-        // Guard: if the file has disappeared since the job was queued, move it
-        // to Error immediately rather than propagating an IO error that would
-        // cause the worker to retry indefinitely.
-        if !self.file_store.source_file_exists(&path).await {
+        // Guard: if the file has disappeared or was replaced since the job was
+        // queued, move the job to Error immediately, because no retry can help.
+        // Replaced content must not be stored under the old file's hash; the
+        // next scan queues it as a new import.
+        let lost_file = if !self.file_store.source_file_exists(&path).await {
+            Some(format!("file no longer exists at {}", path.display()))
+        } else if hash_file(&path).await.map_err(|e| Error::Infrastructure(format!("file hashing failed: {e}")))? != job.file_hash {
+            Some(format!("file was replaced after it was queued: {}", path.display()))
+        } else {
+            None
+        };
+        if let Some(message) = lost_file {
             let import_job_repo = self.repository_service.import_job_repository().clone();
             job.status = ImportStatus::Error;
-            job.error_message = Some(format!("file no longer exists at {}", path.display()));
+            job.error_message = Some(message);
             let j = job;
             return transaction(&**self.repository_service.repository(), |tx| {
                 Box::pin(async move { import_job_repo.update_job(tx, j).await })
@@ -609,6 +621,8 @@ impl PipelineServiceImpl {
                 job_c.status = ImportStatus::NeedsReview;
                 job_c.candidate_book_id = Some(book.id);
                 job_c.metadata_source = js;
+                // Left by an earlier attempt that failed.
+                job_c.error_message = None;
                 let updated_job = import_job_repo.update_job(tx, job_c).await?;
 
                 Ok((book, updated_job))
@@ -663,10 +677,12 @@ impl PipelineServiceImpl {
     }
 
     /// Best-effort: if `process_job_inner` failed or panicked and the import
-    /// job is still stuck in an intermediate state, reset it to `Error` so it
-    /// does not appear as permanently in-progress. Any failure here is logged
-    /// and swallowed — the caller's original error is still returned.
-    async fn try_mark_import_job_error(&self, job_id: ImportJobId, message: String) {
+    /// job is still in an intermediate state, reset it to `Pending` so that the
+    /// next attempt can process it. The scanner doesn't queue the file of a
+    /// `Pending` import again. `ProcessImportHandler::on_failed` marks it as
+    /// `Error` after the last attempt. Any failure here is logged and swallowed
+    /// — the caller's original error is still returned.
+    async fn try_reset_import_job(&self, job_id: ImportJobId, message: String) {
         let import_job_repo = self.repository_service.import_job_repository().clone();
         let outcome = transaction(&**self.repository_service.repository(), |tx| {
             let import_job_repo = import_job_repo.clone();
@@ -676,7 +692,7 @@ impl PipelineServiceImpl {
                     return Ok(());
                 };
                 if matches!(job.status, ImportStatus::Extracting | ImportStatus::Identifying) {
-                    job.status = ImportStatus::Error;
+                    job.status = ImportStatus::Pending;
                     job.error_message = Some(message);
                     import_job_repo.update_job(tx, job).await?;
                 }
@@ -685,14 +701,20 @@ impl PipelineServiceImpl {
         })
         .await;
         if let Err(e) = outcome {
-            tracing::warn!(import_job_id = job_id, error = %e, "failed to reset stuck import job to Error");
+            tracing::warn!(import_job_id = job_id, error = %e, "failed to reset import job to Pending after an error");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    use bb_utils::hash::hash_bytes;
+    use tempfile::tempdir;
 
     use super::{PipelineService, PipelineServiceImpl, cover_min_side, image_dimensions, provider_priority};
     use crate::{
@@ -702,21 +724,32 @@ mod tests {
         format::MockFormatService,
         import::{ImportJob, ImportJobToken, ImportStatus, repository::import_job::MockImportJobRepository},
         metadata::create_metadata_service,
+        pipeline::ExtractedMetadata,
         repository::testing::default_repository_service_builder,
         storage::MockFileStoreService,
     };
 
     // ── process_job ──────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn an_import_that_panics_ends_as_error() {
+    /// Runs an import that fails when its status is `failing_in`, and returns
+    /// it as stored afterwards.
+    async fn run_failing_import(failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        std::fs::write(&path, b"content").unwrap();
+        run_import(&path, failing_in, fail).await
+    }
+
+    /// Runs an import of the file at `path`, which must fail, and returns it as
+    /// stored afterwards. The import's hash is that of `content`.
+    async fn run_import(path: &Path, failing_in: ImportStatus, fail: fn() -> Error) -> (Error, ImportJob) {
         let now = chrono::Utc::now();
         let job = ImportJob {
             id: 1,
             version: 1,
             token: ImportJobToken::new(1),
-            file_path: "/watch/book.epub".to_owned(),
-            file_hash: "hash".to_owned(),
+            file_path: path.to_string_lossy().into_owned(),
+            file_hash: hash_bytes(b"content"),
             file_format: FileFormat::Epub,
             detected_at: now,
             status: ImportStatus::Pending,
@@ -748,10 +781,21 @@ mod tests {
             .build()
             .expect("all fields provided");
 
+        let mut formats = MockFormatService::new();
+        formats.expect_extract_metadata().returning(move |_| {
+            let result = if failing_in == ImportStatus::Extracting {
+                Err(fail())
+            } else {
+                Ok((FileFormat::Epub, ExtractedMetadata::default()))
+            };
+            Box::pin(std::future::ready(result))
+        });
         let mut file_store = MockFileStoreService::new();
         file_store.expect_source_file_exists().returning(|_| Box::pin(std::future::ready(true)));
-        let mut formats = MockFormatService::new();
-        formats.expect_extract_metadata().returning(|_| panic!("simulated"));
+        // The first step after the import is `Identifying` that can fail here.
+        file_store
+            .expect_store_original_file()
+            .returning(move |_, _, _| Box::pin(std::future::ready(Err(fail()))));
 
         let pipeline = PipelineServiceImpl::new(
             Arc::new(repository_service),
@@ -762,11 +806,46 @@ mod tests {
         );
 
         let error = pipeline.process_job(job).await.unwrap_err();
+        let stored = stored.lock().unwrap().clone();
+        (error, stored)
+    }
 
-        assert!(matches!(error, Error::Infrastructure(_)), "{error:?}");
-        let stored = stored.lock().unwrap();
-        assert_eq!(stored.status, ImportStatus::Error);
-        assert_eq!(stored.error_message, Some("Infrastructure error: the job crashed: simulated".to_owned()));
+    #[tokio::test]
+    async fn an_import_that_fails_is_pending_again_with_its_error() {
+        for failing_in in [ImportStatus::Extracting, ImportStatus::Identifying] {
+            let (error, stored) = run_failing_import(failing_in.clone(), || Error::Validation("damaged".into())).await;
+
+            assert!(matches!(error, Error::Validation(_)), "{failing_in}: {error:?}");
+            assert_eq!(stored.status, ImportStatus::Pending, "{failing_in}");
+            assert_eq!(stored.error_message.as_deref(), Some("Validation error: damaged"), "{failing_in}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_that_panics_is_pending_again_with_its_error() {
+        for failing_in in [ImportStatus::Extracting, ImportStatus::Identifying] {
+            let (error, stored) = run_failing_import(failing_in.clone(), || panic!("simulated")).await;
+
+            assert!(matches!(error, Error::Infrastructure(_)), "{failing_in}: {error:?}");
+            assert_eq!(stored.status, ImportStatus::Pending, "{failing_in}");
+            assert_eq!(
+                stored.error_message.as_deref(),
+                Some("Infrastructure error: the job crashed: simulated"),
+                "{failing_in}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_whose_file_cannot_be_read_fails_before_extracting() {
+        // A directory can be opened but not read, whoever runs the test.
+        let dir = tempdir().unwrap();
+
+        let (error, stored) = run_import(dir.path(), ImportStatus::Extracting, || panic!("must not extract")).await;
+
+        assert!(error.to_string().contains("file hashing failed"), "{error}");
+        assert_eq!(stored.status, ImportStatus::Pending);
+        assert_eq!(stored.error_message, Some(error.to_string()));
     }
 
     // ── image_dimensions: PNG
