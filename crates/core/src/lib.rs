@@ -400,7 +400,9 @@ impl CheckedSubsystem for CoreSubsystem {
         }
 
         // ── Worker keepalive loop ────────────────────────────────────────────
-        // JobWorker is recreated on each iteration so it can restart cleanly.
+        // The worker waits out database errors itself and only returns at
+        // shutdown. A panic in it counts as a permanent error, so it is not
+        // restarted.
         let core = &self.core_services;
         loop {
             let worker = JobWorker::new(

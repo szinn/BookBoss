@@ -56,6 +56,23 @@ impl JobWorker {
         }
     }
 
+    /// Makes the jobs that a crash left running pending again, and returns how
+    /// many there were. After any error waits and tries again. Returns `None`
+    /// if shutdown ended the tries.
+    async fn reset_running_jobs(&self, subsys: &SubsystemHandle) -> Option<u64> {
+        loop {
+            let job_repo = self.job_repo.clone();
+            let reset = transaction(&*self.repository, |tx| Box::pin(async move { job_repo.reset_running_to_pending(tx).await })).await;
+            match reset {
+                Ok(reset) => return Some(reset),
+                Err(e) => self.pause_after_error(subsys, "reset_running_to_pending", &e).await,
+            }
+            if subsys.is_shutdown_requested() {
+                return None;
+            }
+        }
+    }
+
     /// Saves a job's result. Tries at least once, and after any error waits and
     /// tries again until shutdown is requested. The result is dropped if the
     /// job was changed elsewhere. Returns `false` if shutdown ended the tries.
@@ -97,14 +114,10 @@ impl JobWorker {
 
 impl IntoSubsystem<Error> for JobWorker {
     async fn run(self, subsys: &mut SubsystemHandle) -> Result<(), Error> {
-        // Crash recovery: reset any jobs left running from a previous crash.
-        // Uses ? intentionally — if DB is unreachable at startup, the error
-        // propagates to the keepalive loop, which triggers the wrapper's check.
-        let reset = transaction(&*self.repository, |tx| {
-            let job_repo = self.job_repo.clone();
-            Box::pin(async move { job_repo.reset_running_to_pending(tx).await })
-        })
-        .await?;
+        // Crash recovery, which must work before the first claim.
+        let Some(reset) = self.reset_running_jobs(subsys).await else {
+            return Ok(());
+        };
 
         if reset > 0 {
             tracing::warn!("reset {} running jobs to pending after startup", reset);
@@ -133,12 +146,10 @@ impl IntoSubsystem<Error> for JobWorker {
                             .await
                             {
                                 Ok(j) => j,
-                                Err(e) if e.is_transient() => {
-                                    tracing::warn!("database error in job worker (claim_next), trying again in {:?}: {e}", self.retry_pause);
-                                    tokio::time::sleep(self.retry_pause).await;
+                                Err(e) => {
+                                    self.pause_after_error(subsys, "claim_next", &e).await;
                                     continue;
                                 }
-                                Err(e) => return Err(e),
                             }
                         };
 
@@ -191,7 +202,10 @@ mod tests {
         time::Duration,
     };
 
-    use tokio::{sync::Notify, time::Instant};
+    use tokio::{
+        sync::{Notify, broadcast::Receiver},
+        time::Instant,
+    };
     use tokio_graceful_shutdown::{IntoSubsystem, SubsystemBuilder, SubsystemHandle, Toplevel};
     use tracing::Level;
 
@@ -202,18 +216,6 @@ mod tests {
         jobs::{Job, JobStatus, repository::MockJobRepository, service::MockJobService},
         repository::testing::make_mock_repo,
     };
-
-    #[test]
-    fn transient_connection_error_is_transient() {
-        let e = Error::RepositoryError(RepositoryError::Connection("gone".into()));
-        assert!(e.is_transient(), "connection error must be transient");
-    }
-
-    #[test]
-    fn infrastructure_error_is_not_transient() {
-        let e = Error::Infrastructure("bad query".into());
-        assert!(!e.is_transient(), "infrastructure error must not be transient");
-    }
 
     // ─── Saving a job's result ───────────────────────────────────────────────
 
@@ -307,8 +309,8 @@ mod tests {
     enum Shutdown {
         /// When the worker looks for the next job.
         AtNextClaim,
-        /// When the first try to save has returned.
-        AfterFirstSave,
+        /// When a database call has first returned an error.
+        AfterFirstError,
     }
 
     /// A call to save a result: the function, and the error text it got.
@@ -341,14 +343,14 @@ mod tests {
             let (done, calls) = (done.clone(), calls.clone());
             move |function: &'static str, job: Job, error: Option<String>| {
                 calls.lock().unwrap().push((function, error));
-                if shutdown == Shutdown::AfterFirstSave {
-                    done.notify_one();
-                }
                 let result = match saves.lock().unwrap().pop_front().expect("saved too often") {
                     Save::Works => Ok(Some(job)),
                     Save::NoMatch => Ok(None),
                     Save::Fails(error) => Err(error),
                 };
+                if result.is_err() && shutdown == Shutdown::AfterFirstError {
+                    done.notify_one();
+                }
                 Box::pin(std::future::ready(result))
             }
         };
@@ -381,6 +383,22 @@ mod tests {
             events,
         );
 
+        let elapsed = run_until_shutdown(worker, done).await;
+        let jobs_changed_events = count_jobs_changed(&mut received);
+        let saves = calls.lock().unwrap().clone();
+        let claims = *claims.lock().unwrap();
+        Outcome {
+            saves,
+            claims,
+            logs: logs.about_saving(),
+            jobs_changed_events,
+            elapsed,
+        }
+    }
+
+    /// Runs `worker` until `done` is notified, then shuts it down. Returns how
+    /// long that took.
+    async fn run_until_shutdown(worker: JobWorker, done: Arc<Notify>) -> Duration {
         let started = Instant::now();
         Toplevel::new(async move |s: &mut SubsystemHandle| {
             s.start(SubsystemBuilder::new("worker", worker.into_subsystem()));
@@ -392,22 +410,31 @@ mod tests {
         .handle_shutdown_requests(Duration::from_secs(3))
         .await
         .expect("the worker must end without an error");
-        let elapsed = started.elapsed();
+        started.elapsed()
+    }
 
-        let mut jobs_changed_events = 0;
+    fn count_jobs_changed(received: &mut Receiver<AppEvent>) -> usize {
+        let mut count = 0;
         while let Ok(event) = received.try_recv() {
             assert!(matches!(event, AppEvent::JobsChanged));
-            jobs_changed_events += 1;
+            count += 1;
         }
-        let saves = calls.lock().unwrap().clone();
-        let claims = *claims.lock().unwrap();
-        Outcome {
-            saves,
-            claims,
-            logs: logs.about_saving(),
-            jobs_changed_events,
-            elapsed,
-        }
+        count
+    }
+
+    /// One error of each kind that the database can return.
+    fn every_error() -> Vec<Error> {
+        vec![
+            RepositoryError::Busy("locked".into()).into(),
+            RepositoryError::Connection("gone".into()).into(),
+            RepositoryError::Database("disk full".into()).into(),
+            RepositoryError::ReadOnly.into(),
+            RepositoryError::Constraint("broken".into()).into(),
+            RepositoryError::Conflict.into(),
+            RepositoryError::NotFound.into(),
+            RepositoryError::QueryCanceled.into(),
+            Error::Infrastructure("other".into()),
+        ]
     }
 
     /// Each way a job can end, with the call that saves it.
@@ -436,17 +463,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_result_is_saved_again_after_any_error() {
-        let errors: Vec<Error> = vec![
-            RepositoryError::Busy("locked".into()).into(),
-            RepositoryError::Connection("gone".into()).into(),
-            RepositoryError::Database("disk full".into()).into(),
-            RepositoryError::ReadOnly.into(),
-            RepositoryError::Constraint("broken".into()).into(),
-            RepositoryError::Conflict.into(),
-            RepositoryError::NotFound.into(),
-            RepositoryError::QueryCanceled.into(),
-            Error::Infrastructure("other".into()),
-        ];
+        let errors = every_error();
         for (result, save) in results() {
             let expected: Vec<_> = errors.iter().map(|e| paused(save.0, &e.to_string())).collect();
             let saves = errors.iter().cloned().map(Save::Fails).chain([Save::Works]).collect();
@@ -491,12 +508,129 @@ mod tests {
         for (result, save) in results() {
             let saves = vec![Save::fails(RepositoryError::Busy("locked".into()))];
 
-            let outcome = run_job(result, saves, Shutdown::AfterFirstSave).await;
+            let outcome = run_job(result, saves, Shutdown::AfterFirstError).await;
 
             assert_eq!(outcome.saves, [save]);
             assert_eq!(outcome.claims, 1, "no other job may be claimed");
             assert_eq!(outcome.jobs_changed_events, 0);
             assert!(outcome.elapsed < Duration::from_secs(1), "{:?}", outcome.elapsed);
         }
+    }
+
+    // ─── Starting and claiming ───────────────────────────────────────────────
+
+    struct Started {
+        /// The resets and claims, in the order they were made.
+        calls: Vec<&'static str>,
+        logs: Vec<String>,
+        jobs_changed_events: usize,
+        elapsed: Duration,
+    }
+
+    /// Runs a worker with an empty queue. The reset and the claim each fail
+    /// with their errors in turn and then work. The reset finds one running
+    /// job. Needs paused time.
+    async fn start_worker(reset_errors: Vec<Error>, claim_errors: Vec<Error>, shutdown: Shutdown) -> Started {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+
+        let done = Arc::new(Notify::new());
+        let calls = Arc::new(Mutex::new(vec![]));
+        let mut jobs = MockJobRepository::new();
+
+        let (failed, made) = (done.clone(), calls.clone());
+        let mut errors = VecDeque::from(reset_errors);
+        jobs.expect_reset_running_to_pending().returning(move |_| {
+            made.lock().unwrap().push("reset");
+            let result = errors.pop_front().map_or(Ok(1), Err);
+            if result.is_err() && shutdown == Shutdown::AfterFirstError {
+                failed.notify_one();
+            }
+            Box::pin(std::future::ready(result))
+        });
+
+        let (claimed, made) = (done.clone(), calls.clone());
+        let mut errors = VecDeque::from(claim_errors);
+        jobs.expect_claim_next().returning(move |_| {
+            made.lock().unwrap().push("claim");
+            let result = errors.pop_front().map_or(Ok(None), Err);
+            if result.is_ok() || shutdown == Shutdown::AfterFirstError {
+                claimed.notify_one();
+            }
+            Box::pin(std::future::ready(result))
+        });
+
+        let events = create_event_service(16);
+        let mut received = events.subscribe();
+        let worker = JobWorker::new(
+            Arc::new(MockJobService::new()),
+            Arc::new(make_mock_repo()),
+            Arc::new(jobs),
+            Duration::from_secs(5),
+            RETRY_PAUSE,
+            events,
+        );
+
+        let elapsed = run_until_shutdown(worker, done).await;
+        let calls = calls.lock().unwrap().clone();
+        let logs = logs.0.lock().unwrap().clone();
+        Started {
+            calls,
+            logs,
+            jobs_changed_events: count_jobs_changed(&mut received),
+            elapsed,
+        }
+    }
+
+    const RESET_ONE: &str = "WARN reset 1 running jobs to pending after startup";
+
+    /// Nothing may be claimed before the reset has worked, or the jobs left
+    /// running by a crash would stay stuck.
+    #[tokio::test(start_paused = true)]
+    async fn the_reset_is_tried_again_after_any_error() {
+        let errors = every_error();
+        let mut expected: Vec<_> = errors.iter().map(|e| paused("reset_running_to_pending", &e.to_string())).collect();
+        expected.push(RESET_ONE.to_owned());
+
+        let started = start_worker(errors, vec![], Shutdown::AtNextClaim).await;
+
+        assert_eq!(started.calls, [vec!["reset"; 10], vec!["claim"]].concat());
+        assert_eq!(started.logs, expected);
+        assert_eq!(started.jobs_changed_events, 1);
+        assert!(started.elapsed >= RETRY_PAUSE * 9, "{:?}", started.elapsed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claiming_is_tried_again_after_any_error() {
+        let errors = every_error();
+        let mut expected = vec![RESET_ONE.to_owned()];
+        expected.extend(errors.iter().map(|e| paused("claim_next", &e.to_string())));
+
+        let started = start_worker(vec![], errors, Shutdown::AtNextClaim).await;
+
+        assert_eq!(started.calls, [vec!["reset"], vec!["claim"; 10]].concat());
+        assert_eq!(started.logs, expected);
+        assert!(started.elapsed >= RETRY_PAUSE * 9, "{:?}", started.elapsed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_the_wait_to_reset_again_at_once() {
+        let errors = vec![RepositoryError::ReadOnly.into()];
+
+        let started = start_worker(errors, vec![], Shutdown::AfterFirstError).await;
+
+        assert_eq!(started.calls, ["reset"], "no job may be claimed");
+        assert_eq!(started.jobs_changed_events, 0);
+        assert!(started.elapsed < Duration::from_secs(1), "{:?}", started.elapsed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_the_wait_to_claim_again_at_once() {
+        let errors = vec![RepositoryError::Busy("locked".into()).into()];
+
+        let started = start_worker(vec![], errors, Shutdown::AfterFirstError).await;
+
+        assert_eq!(started.calls, ["reset", "claim"]);
+        assert!(started.elapsed < Duration::from_secs(1), "{:?}", started.elapsed);
     }
 }
