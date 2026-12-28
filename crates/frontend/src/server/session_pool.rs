@@ -29,6 +29,9 @@ impl Debug for BackendSessionPool {
 /// the `AuthConfig` by `auth_config`, so that `session_user_id` finds it.
 const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
 
+/// How long a session lasts after it was last saved. Must stay longer than the
+/// 60 minutes `axum_session` keeps an idle session in memory: the expiry date
+/// is only checked when a session is loaded from the database.
 const DEFAULT_EXPIRATION_DURATION: Duration = Duration::days(7);
 
 /// The `SessionStore` configuration.
@@ -156,7 +159,8 @@ mod tests {
     };
 
     use axum::http::{Method, StatusCode};
-    use bb_core::{types::Capability, user::User};
+    use bb_core::{auth::NewSession, types::Capability, user::User};
+    use chrono::{Duration, Utc};
     use serde_json::json;
 
     use super::session_user_id;
@@ -225,6 +229,49 @@ mod tests {
 
         assert_eq!(browser.whoami(&app).await, ANONYMOUS);
         assert_eq!(browser.whoami(&app).await, "bob");
+    }
+
+    /// Signs `user` in, then leaves the session as it would be after a restart
+    /// that follows its expiry: the row's date has passed and nothing is in
+    /// memory. Returns the browser and the session's ID.
+    async fn sign_in_and_expire(app: &TestApp, user: &User) -> (Browser, String) {
+        let browser = app.sign_in(user).await;
+        let id = app.session_ids().await.remove(0);
+        let session = app.services.auth_service.load(&id).await.unwrap().unwrap();
+        let expired = NewSession::new(&id, session.session, Utc::now() - Duration::days(1))
+            .unwrap()
+            .with_user_id(Some(user.id));
+        app.services.auth_service.store(expired).await.unwrap();
+        app.store.force_memory_remove_session(id.clone()).unwrap();
+        (browser, id)
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_anonymous() {
+        let app = TestApp::with_production_session_saving().await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let (mut browser, _) = sign_in_and_expire(&app, &bob).await;
+
+        assert_eq!(browser.whoami(&app).await, ANONYMOUS);
+        assert_eq!(browser.whoami(&app).await, ANONYMOUS);
+        assert!(
+            app.services.auth_service.delete_by_user_id(bob.id).await.unwrap().is_empty(),
+            "the row must no longer belong to the user"
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_in_with_an_expired_session_gives_a_new_id() {
+        let app = TestApp::with_production_session_saving().await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let (mut browser, expired_id) = sign_in_and_expire(&app, &bob).await;
+
+        browser.get(&app, &format!("/test/login/{}", bob.id)).await;
+
+        assert_eq!(browser.whoami(&app).await, "bob");
+        let ids = app.services.auth_service.delete_by_user_id(bob.id).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_ne!(ids[0], expired_id);
     }
 
     #[test]

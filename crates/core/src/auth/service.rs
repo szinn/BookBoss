@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+use chrono::{DateTime, Utc};
+
 use crate::{
     Error, RepositoryError,
     auth::{ForcedPasswordChange, NewSession, OidcLoginOutcome, Session},
@@ -43,6 +45,11 @@ async fn delay_for_unknown_user() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// A session is no longer valid from the instant it expires.
+fn is_expired(session: &Session, now: DateTime<Utc>) -> bool {
+    session.expires_at <= now
+}
+
 pub(crate) struct AuthServiceImpl {
     repository_service: Arc<RepositoryService>,
 }
@@ -65,7 +72,8 @@ impl AuthService for AuthServiceImpl {
 
     async fn load(&self, id: &str) -> Result<Option<Session>, Error> {
         let id = id.to_owned();
-        with_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)
+        let session = with_transaction!(self, session_repository, |tx| session_repository.load(tx, &id).await)?;
+        Ok(session.filter(|session| !is_expired(session, Utc::now())))
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
@@ -173,7 +181,7 @@ mod tests {
 
     use chrono::Utc;
 
-    use super::{AuthService, AuthServiceImpl};
+    use super::{AuthService, AuthServiceImpl, is_expired};
     use crate::{
         Error, RepositoryError,
         auth::{ForcedPasswordChange, NewSession, OidcLoginOutcome, Session, SessionBuilder, repository::MockSessionRepository},
@@ -299,6 +307,38 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    async fn load_expiring_at(expires_at: chrono::DateTime<Utc>) -> Option<Session> {
+        let mut session = fake_session("sess-1");
+        session.expires_at = expires_at;
+        let mut session_repo = MockSessionRepository::new();
+        session_repo.expect_load().returning(move |_, _| {
+            let session = session.clone();
+            Box::pin(async move { Ok(Some(session)) })
+        });
+        create_service(session_repo).load("sess-1").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_load_refuses_an_expired_session() {
+        assert!(load_expiring_at(Utc::now() - chrono::Duration::seconds(1)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_load_refuses_a_session_expiring_now() {
+        // `load` reads the clock later, so this is never still valid.
+        assert!(load_expiring_at(Utc::now()).await.is_none());
+    }
+
+    #[test]
+    fn test_is_expired_from_the_instant_of_expiry() {
+        let session = fake_session("sess-1");
+        let tick = chrono::Duration::nanoseconds(1);
+
+        assert!(!is_expired(&session, session.expires_at - tick));
+        assert!(is_expired(&session, session.expires_at));
+        assert!(is_expired(&session, session.expires_at + tick));
     }
 
     // ─── delete_by_id ────────────────────────────────────────────────────────
