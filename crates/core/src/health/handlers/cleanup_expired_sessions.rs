@@ -73,4 +73,19 @@ mod tests {
         let handler = CleanupExpiredSessionsHandler::new(core);
         handler.handle(serde_json::json!({})).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn is_due_right_after_startup() {
+        let repo_service = Arc::new(default_repository_service_builder().build().unwrap());
+        let core = crate::create_services(
+            default_external_services_builder().repository_service(repo_service).build().unwrap(),
+            "test-secret",
+        )
+        .unwrap();
+
+        crate::before_start(&core);
+
+        let due = core.health_service.due_tasks().await;
+        assert!(due.iter().any(|job_type| job_type == CleanupExpiredSessionsHandler::JOB_TYPE), "due: {due:?}");
+    }
 }

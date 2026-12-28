@@ -69,7 +69,9 @@ impl TestApp {
 
     /// An app where `AuthService::delete_by_user_id` and `delete_by_expiry`
     /// always fail. Password changes and user deletion delete sessions in their
-    /// own transaction first, so only the cleanup after that is affected.
+    /// own transaction first, so for them only the later `delete_by_user_id`
+    /// cleanup is affected. Expiry cleanup has no such earlier delete, so it
+    /// removes nothing.
     pub(crate) async fn with_failing_session_cleanup() -> Self {
         Self::with_services(|services| services.auth_service = Arc::new(FailingSessionCleanup(services.auth_service.clone()))).await
     }

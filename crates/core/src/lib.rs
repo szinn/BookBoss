@@ -325,7 +325,7 @@ pub fn before_start(core: &Arc<CoreServices>) {
     hs.register_task(HealthTaskConfig {
         name: handler.display_name().into(),
         job_type: handler.job_type().into(),
-        run_on_startup: false,
+        run_on_startup: true,
         interval_minutes: Some(1440),
         priority: PRIORITY_HEALTH,
     });
