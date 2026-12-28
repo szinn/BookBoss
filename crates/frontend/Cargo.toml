@@ -46,6 +46,7 @@ bb-core = { workspace = true, features = ["test-support"] }
 bb-database.workspace = true
 sea-orm.workspace = true
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber.workspace = true
 
 [features]
 web = ["dioxus/web"]

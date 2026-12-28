@@ -67,9 +67,9 @@ impl TestApp {
         Self::build(session_config(), |_| {}).await
     }
 
-    /// An app where `AuthService::delete_by_user_id` always fails. Password
-    /// changes and user deletion delete sessions in their own transaction
-    /// first, so only the cleanup after that is affected.
+    /// An app where `AuthService::delete_by_user_id` and `delete_by_expiry`
+    /// always fail. Password changes and user deletion delete sessions in their
+    /// own transaction first, so only the cleanup after that is affected.
     pub(crate) async fn with_failing_session_cleanup() -> Self {
         Self::with_services(|services| services.auth_service = Arc::new(FailingSessionCleanup(services.auth_service.clone()))).await
     }
@@ -161,7 +161,8 @@ impl TestApp {
     }
 }
 
-/// Passes everything on to the real service, except `delete_by_user_id`.
+/// Passes everything on to the real service, except `delete_by_user_id`
+/// and `delete_by_expiry`.
 struct FailingSessionCleanup(Arc<dyn AuthService>);
 
 #[async_trait::async_trait]
@@ -187,7 +188,7 @@ impl AuthService for FailingSessionCleanup {
     }
 
     async fn delete_by_expiry(&self) -> Result<Vec<String>, Error> {
-        self.0.delete_by_expiry().await
+        Err(Error::RepositoryError(RepositoryError::Database("db error".to_owned())))
     }
 
     async fn delete_by_user_id(&self, _user_id: UserId) -> Result<Vec<String>, Error> {

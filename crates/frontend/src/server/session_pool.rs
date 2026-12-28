@@ -30,8 +30,8 @@ impl Debug for BackendSessionPool {
 const SESSION_USER_ID_KEY: &str = "user_auth_session_id";
 
 /// How long a session lasts after it was last saved. Must stay longer than the
-/// 60 minutes `axum_session` keeps an idle session in memory: the expiry date
-/// is only checked when a session is loaded from the database.
+/// 60 minutes `axum_session` keeps an idle session in memory: it checks the
+/// expiry of a session in memory only once the session has been idle that long.
 const DEFAULT_EXPIRATION_DURATION: Duration = Duration::days(7);
 
 /// The `SessionStore` configuration.
@@ -113,11 +113,16 @@ impl DatabasePool for BackendSessionPool {
     }
 
     async fn delete_by_expiry(&self, _table_name: &str) -> Result<Vec<String>, DatabaseError> {
-        self.core_services
-            .auth_service
-            .delete_by_expiry()
-            .await
-            .map_err(|e| DatabaseError::GenericDeleteError(e.to_string()))
+        // An error would end `axum_session`'s cleanup loop, and its memory
+        // cleanup with it, until the server restarts. The IDs it would get back
+        // are only used by its `key-store` feature, which is off.
+        match self.core_services.auth_service.delete_by_expiry().await {
+            Ok(ids) => Ok(ids),
+            Err(e) => {
+                tracing::error!(error = %e, "Couldn't delete expired sessions, will try again later");
+                Ok(Vec::new())
+            }
+        }
     }
 
     async fn delete_all(&self, _table_name: &str) -> Result<(), DatabaseError> {
@@ -153,17 +158,21 @@ impl HasPermission<BackendSessionPool> for AuthUser {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        io,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use axum::http::{Method, StatusCode};
+    use axum_session::DatabasePool;
     use bb_core::{auth::NewSession, types::Capability, user::User};
     use chrono::{Duration, Utc};
     use serde_json::json;
 
-    use super::session_user_id;
+    use super::{BackendSessionPool, session_user_id};
     use crate::server::test_app::{ANONYMOUS, Browser, TestApp};
 
     /// Calls the admin user-list server function.
@@ -272,6 +281,45 @@ mod tests {
         let ids = app.services.auth_service.delete_by_user_id(bob.id).await.unwrap();
         assert_eq!(ids.len(), 1);
         assert_ne!(ids[0], expired_id);
+    }
+
+    /// Collects what is logged while it is the writer of a subscriber.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An error would end `axum_session`'s cleanup loop until the next restart.
+    #[tokio::test]
+    async fn failed_expiry_cleanup_is_logged_and_reported_as_nothing_deleted() {
+        let app = TestApp::with_failing_session_cleanup().await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        app.sign_in(&bob).await;
+        let id = app.session_ids().await.remove(0);
+        let pool = BackendSessionPool::new(app.services.clone());
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let deleted = pool.delete_by_expiry("sessions").await;
+        drop(guard);
+
+        assert_eq!(deleted.unwrap(), Vec::<String>::new());
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("Couldn't delete expired sessions, will try again later"), "{log}");
+        assert!(log.contains("db error"), "{log}");
+        assert!(!log.contains(&id), "the log holds a session ID");
     }
 
     #[test]
