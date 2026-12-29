@@ -80,6 +80,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "rustls",
     "gzip",
 ] }
+http-body = "1.1.0"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = [
     "compression-full",

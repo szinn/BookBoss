@@ -56,7 +56,7 @@ use {
         book_detail_page::to_reading_state_dto,
         server_helpers::{authenticated_user, to_server_err},
     },
-    crate::server::{AuthSession, AuthUser, BackendSessionPool},
+    crate::server::{AuthSession, AuthUser, BackendSessionPool, perf},
     axum::http::Method,
     axum_session_auth::{Auth, Rights},
     bb_core::{
@@ -66,7 +66,7 @@ use {
         reading::ReadStatus,
         types::Capability,
     },
-    std::sync::Arc,
+    std::{sync::Arc, time::Instant},
 };
 
 /// Hydrates a slice of `Book`s into `BookSummary` view-models.
@@ -164,6 +164,7 @@ pub(crate) async fn hydrate_books(
 async fn list_books(sort: crate::components::SortOrder, library_token: Option<String>) -> Result<ListBooksResponse, ServerFnError> {
     use std::collections::HashMap;
 
+    let start = Instant::now();
     let current_user = authenticated_user(&auth_session)?;
     let user_id = current_user.id();
 
@@ -204,6 +205,9 @@ async fn list_books(sort: crate::components::SortOrder, library_token: Option<St
         (Some(lib_id), lib.is_system, is_owner, Some(token_str.to_string()))
     };
 
+    let library_time = start.elapsed();
+
+    let step = Instant::now();
     let filter = BookQuery {
         sort: Some(to_core_sort(sort)),
         ..Default::default()
@@ -214,8 +218,11 @@ async fn list_books(sort: crate::components::SortOrder, library_token: Option<St
         .await
         .map_err(to_server_err)?;
 
+    let books_time = step.elapsed();
+
     // Load per-user reading state scoped to the fetched books (avoids page
     // limits).
+    let step = Instant::now();
     let book_ids: Vec<bb_core::book::BookId> = books.iter().map(|b| b.id).collect();
     let reading_metas = core_services
         .reading_service
@@ -228,7 +235,11 @@ async fn list_books(sort: crate::components::SortOrder, library_token: Option<St
         .map(|m| (m.book_id, to_reading_state_dto(m)))
         .collect();
 
+    let reading_time = step.elapsed();
+
+    let step = Instant::now();
     let summaries = hydrate_books(&books, &core_services, Some(&reading_map)).await?;
+    let hydrate_time = step.elapsed();
 
     // Build the "Currently Reading" list only for libraries the user owns or
     // system libraries (e.g. "All Books").  When browsing another user's
@@ -248,6 +259,17 @@ async fn list_books(sort: crate::components::SortOrder, library_token: Option<St
     } else {
         vec![]
     };
+
+    tracing::debug!(
+        target: perf::TARGET,
+        books = summaries.len(),
+        library_ms = perf::ms(library_time),
+        books_ms = perf::ms(books_time),
+        reading_ms = perf::ms(reading_time),
+        hydrate_ms = perf::ms(hydrate_time),
+        total_ms = perf::ms(start.elapsed()),
+        "list_books"
+    );
 
     Ok(ListBooksResponse {
         books: summaries,

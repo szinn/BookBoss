@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tracing::subscriber::DefaultGuard;
+use tracing::{Level, subscriber::DefaultGuard};
 
 /// Collects what is logged while it is the writer of a subscriber.
 #[derive(Clone, Default)]
@@ -29,8 +29,17 @@ impl Log {
 
 /// Collects what this thread logs until the guard is dropped.
 pub(crate) fn capture_log() -> (Log, DefaultGuard) {
+    capture_log_at(Level::INFO)
+}
+
+/// Like `capture_log`, with messages up to `level`.
+pub(crate) fn capture_log_at(level: Level) -> (Log, DefaultGuard) {
     let log = Log::default();
     let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
     (log, tracing::subscriber::set_default(subscriber))
 }

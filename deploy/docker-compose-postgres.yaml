@@ -72,6 +72,7 @@ services:
 
       # ── Optional: Logging ────────────────────────────────────
       # Log level (default: info). Examples: debug, warn, bookboss=debug
+      # To log how long requests and page loads take: "info,bb_perf=debug"
       # RUST_LOG: "info"
     depends_on:
       db:

@@ -936,6 +936,7 @@ dependencies = [
  "clap",
  "dioxus",
  "dioxus-server",
+ "http-body",
  "md-5",
  "openidconnect",
  "quick-xml",

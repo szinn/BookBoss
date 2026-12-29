@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{io, sync::Arc, time::Instant};
 
 use axum::{
     Extension,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query},
     http::{HeaderValue, StatusCode, header},
     response::Response,
@@ -10,7 +10,7 @@ use axum::{
 use bb_core::{CoreServices, book::BookToken};
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::AuthSession;
+use super::{AuthSession, perf};
 
 static BLANK_COVER: &[u8] = include_bytes!("../../assets/BlankCover.png");
 
@@ -70,6 +70,7 @@ pub(crate) async fn serve_cover(
         Err(_) => return Response::builder().status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap(),
     };
 
+    let start = Instant::now();
     let book = match core_services.book_service.find_book_by_token(token).await {
         Ok(Some(b)) => b,
         Ok(None) => return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
@@ -78,69 +79,72 @@ pub(crate) async fn serve_cover(
         }
         Err(_) => return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Body::empty()).unwrap(),
     };
+    let lookup = start.elapsed();
 
-    if !book.has_cover {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))
-            .header(header::CACHE_CONTROL, HeaderValue::from_static(NOT_CACHED))
-            .body(Body::from(BLANK_COVER))
-            .unwrap();
-    }
-
-    let mut cache_control = cache_control(query.v.as_deref(), book.updated_at, Utc::now());
-
-    let (data, content_type) = if query.full == Some(true) {
-        // Full-size cover requested — skip thumbnail.
-        let cover_path = core_services.file_store.cover_path(token);
-        match tokio::fs::read(&cover_path).await {
-            Ok(d) => (d, "image/jpeg"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))
-                    .header(header::CACHE_CONTROL, HeaderValue::from_static(NOT_CACHED))
-                    .body(Body::from(BLANK_COVER))
-                    .unwrap();
-            }
+    let read_start = Instant::now();
+    let cover = if book.has_cover {
+        match read_cover(&core_services, token, query.full == Some(true)).await {
+            Ok(cover) => cover,
             Err(_) => return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Body::empty()).unwrap(),
         }
     } else {
-        // Default: serve thumbnail if available, fall back to full-size cover.
-        let thumb_path = core_services.file_store.thumbnail_path(token);
-        match tokio::fs::read(&thumb_path).await {
-            Ok(d) => (d, "image/jpeg"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Not cached, so that the thumbnail is used once it exists.
-                cache_control = NOT_CACHED;
-                let cover_path = core_services.file_store.cover_path(token);
-                match tokio::fs::read(&cover_path).await {
-                    Ok(d) => (d, "image/jpeg"),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))
-                            .header(header::CACHE_CONTROL, HeaderValue::from_static(NOT_CACHED))
-                            .body(Body::from(BLANK_COVER))
-                            .unwrap();
-                    }
-                    Err(_) => {
-                        return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Body::empty()).unwrap();
-                    }
-                }
-            }
-            Err(_) => {
-                return Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Body::empty()).unwrap();
-            }
-        }
+        Cover::Blank
     };
+    let read = read_start.elapsed();
+
+    let versioned = cache_control(query.v.as_deref(), book.updated_at, Utc::now());
+    let (kind, body, content_type, cache_control) = match cover {
+        Cover::Requested(data) => ("requested", Bytes::from(data), "image/jpeg", versioned),
+        // Not cached, so that the thumbnail is used once it exists.
+        Cover::MissingThumbnail(data) => ("missing_thumbnail", Bytes::from(data), "image/jpeg", NOT_CACHED),
+        Cover::Blank => ("blank", Bytes::from_static(BLANK_COVER), "image/png", NOT_CACHED),
+    };
+
+    tracing::debug!(
+        target: perf::TARGET,
+        kind,
+        full = query.full == Some(true),
+        lookup_ms = perf::ms(lookup),
+        read_ms = perf::ms(read),
+        bytes = body.len(),
+        cache_control,
+        "cover"
+    );
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(header::CACHE_CONTROL, HeaderValue::from_static(cache_control))
-        .body(Body::from(data))
+        .body(Body::from(body))
         .unwrap()
+}
+
+enum Cover {
+    /// The size that was asked for.
+    Requested(Vec<u8>),
+    /// The full-size cover, because the book has no thumbnail.
+    MissingThumbnail(Vec<u8>),
+    /// The book has no cover file.
+    Blank,
+}
+
+async fn read_cover(core_services: &CoreServices, token: BookToken, full: bool) -> io::Result<Cover> {
+    if !full && let Some(data) = read_if_exists(&core_services.file_store.thumbnail_path(token)).await? {
+        return Ok(Cover::Requested(data));
+    }
+    Ok(match read_if_exists(&core_services.file_store.cover_path(token)).await? {
+        Some(data) if full => Cover::Requested(data),
+        Some(data) => Cover::MissingThumbnail(data),
+        None => Cover::Blank,
+    })
+}
+
+async fn read_if_exists(path: &std::path::Path) -> io::Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

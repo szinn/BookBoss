@@ -31,6 +31,7 @@ pub(crate) mod kobo;
 pub(crate) mod koreader;
 pub(crate) mod oidc;
 pub(crate) mod opds;
+pub(crate) mod perf;
 pub(crate) mod session_pool;
 #[cfg(test)]
 pub(crate) mod stalled_server;
@@ -113,7 +114,11 @@ impl IntoSubsystem<anyhow::Error> for FrontendSubsystem {
             .layer(Extension(core_services.health_service.clone()))
             .layer(Extension(core_services))
             .layer(Extension(frontend_config));
-        let app_router = session_pool::with_session_layers(app_router, session_store).layer(middleware);
+        let app_router = session_pool::with_session_layers(app_router, session_store)
+            .layer(middleware)
+            // Added last, so that it times everything above, including the session
+            // lookup and compression.
+            .layer(axum::middleware::from_fn(perf::log_request));
 
         let health_handler = || async { axum::http::StatusCode::OK };
         let router = axum::Router::new()
