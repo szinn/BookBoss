@@ -220,6 +220,7 @@ fn BookCard(book: BookSummary) -> Element {
                     }
                 },
                 img {
+                    loading: "lazy",
                     src: "/api/v1/covers/{book.token}?v={book.updated_at}",
                     alt: "{book.title}",
                     class: "w-full max-w-[256px] mx-auto object-cover rounded shadow-sm",

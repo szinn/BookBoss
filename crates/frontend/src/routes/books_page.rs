@@ -462,6 +462,7 @@ fn CurrentlyReadingSection(books: Vec<BookSummary>) -> Element {
                                     navigator.push(Route::BookDetailPage { token: tok.clone() });
                                 },
                                 img {
+                                    loading: "lazy",
                                     src: "/api/v1/covers/{book.token}?v={book.updated_at}",
                                     alt: "{book.title}",
                                     class: "w-full object-cover rounded shadow-sm",
