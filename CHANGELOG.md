@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.45](https://github.com/szinn/BookBoss/compare/v0.8.44..v0.8.45) - 2026-12-29
+
+### Features
+
+- _(frontend)_ Add timing logs for the book list and covers - ([112d52a](https://github.com/szinn/BookBoss/commit/112d52a9fdec3789f01d1f70a656ac2fae72e18f))
+
+### Performance
+
+- _(frontend)_ Let browsers cache covers - ([1ea10c6](https://github.com/szinn/BookBoss/commit/1ea10c6580a68c795e7a0b7cd930340f6967db78))
+- _(frontend)_ Lazy-load covers in the book grid - ([8024629](https://github.com/szinn/BookBoss/commit/80246291df50aaac8c988d3ceb9139ee9f9b88b7))
+
 ## [0.8.44](https://github.com/szinn/BookBoss/compare/v0.8.43..v0.8.44) - 2026-12-29
 
 ### Bug Fixes
