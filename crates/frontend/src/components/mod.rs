@@ -23,6 +23,8 @@ pub(crate) use nav_bar::{ACTIVE_LIBRARY, NavBar, get_default_library_token_for_u
 pub(crate) use register_admin_form::RegisterAdminForm;
 pub(crate) use search::{PENDING_SEARCH, SEARCH_TEXT, filter_books_by_search};
 pub(crate) use selection::{LANGUAGE_CODES, SelectionActionBar, SelectionToggle};
+#[cfg(feature = "server")]
+pub(crate) use series_tile::SeriesCover;
 pub(crate) use series_tile::{SeriesTile, SeriesTileData};
 pub(crate) use shelf_bar::ShelfBar;
 #[cfg(feature = "server")]

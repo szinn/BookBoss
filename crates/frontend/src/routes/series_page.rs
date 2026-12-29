@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use {
+    crate::components::SeriesCover,
     crate::routes::server_helpers::{authenticated_user, to_server_err},
     crate::server::AuthSession,
     bb_core::{
@@ -48,7 +49,13 @@ async fn get_all_series() -> Result<Vec<SeriesTileData>, ServerFnError> {
         });
         books.truncate(3);
 
-        let cover_book_tokens: Vec<String> = books.iter().map(|b| b.token.to_string()).collect();
+        let covers = books
+            .iter()
+            .map(|b| SeriesCover {
+                book_token: b.token.to_string(),
+                version: b.updated_at.timestamp(),
+            })
+            .collect();
 
         // Get first author from first book
         let (first_author_token, first_author_name) = if let Some(first_book) = books.first() {
@@ -72,7 +79,7 @@ async fn get_all_series() -> Result<Vec<SeriesTileData>, ServerFnError> {
             book_count,
             first_author_token,
             first_author_name,
-            cover_book_tokens,
+            covers,
         });
     }
 

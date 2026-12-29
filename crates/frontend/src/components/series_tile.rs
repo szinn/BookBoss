@@ -5,20 +5,28 @@ use serde::{Deserialize, Serialize};
 use crate::Route;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SeriesCover {
+    pub book_token: String,
+    /// The book's `updated_at` in Unix seconds, which lets the browser cache
+    /// the cover.
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SeriesTileData {
     pub token: String,
     pub name: String,
     pub book_count: u64,
     pub first_author_token: Option<String>,
     pub first_author_name: Option<String>,
-    /// Book tokens for cover images (up to 3, earliest first).
-    pub cover_book_tokens: Vec<String>,
+    /// Book covers (up to 3, earliest first).
+    pub covers: Vec<SeriesCover>,
 }
 
 /// A card showing fanned cover art for a series with name, author, and count.
 #[component]
 pub(crate) fn SeriesTile(data: SeriesTileData) -> Element {
-    let covers = &data.cover_book_tokens;
+    let covers = &data.covers;
 
     rsx! {
         div { class: "flex flex-col items-center",
@@ -36,7 +44,7 @@ pub(crate) fn SeriesTile(data: SeriesTileData) -> Element {
                     }
                 } else {
                     // Back covers rendered first (lower z-index), front cover last (on top)
-                    for (i, book_token) in covers.iter().enumerate().rev() {
+                    for (i, cover) in covers.iter().enumerate().rev() {
                         {
                             // Cover 0: front, centered. Cover 1: behind-left, rotated CCW. Cover 2: behind-right, rotated CW.
                             let style = match i {
@@ -46,8 +54,8 @@ pub(crate) fn SeriesTile(data: SeriesTileData) -> Element {
                             };
                             rsx! {
                                 img {
-                                    key: "{book_token}",
-                                    src: "/api/v1/covers/{book_token}",
+                                    key: "{cover.book_token}",
+                                    src: "/api/v1/covers/{cover.book_token}?v={cover.version}",
                                     alt: "{data.name}",
                                     class: "object-cover rounded shadow-sm",
                                     style: style,
