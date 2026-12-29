@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.44](https://github.com/szinn/BookBoss/compare/v0.8.43..v0.8.44) - 2026-12-29
+
+### Bug Fixes
+
+- _(core)_ Restart the job worker after a crash - ([7dc26f3](https://github.com/szinn/BookBoss/commit/7dc26f38cc45f20e6d3103e0129d8cd81bd5269b))
+- _(core)_ Clear old Core failure messages at start - ([ad1ddaf](https://github.com/szinn/BookBoss/commit/ad1ddaf2f307fe13698b5b203227406a95c66810))
+- _(core)_ Leave a bookdrop file alone while its import is being retried - ([02f3734](https://github.com/szinn/BookBoss/commit/02f3734b5f272fa5e1d68d14688fe5e3fcfafe6f))
+- _(core)_ Queue imports that the health check resets, and clean up failed ones - ([aadb44b](https://github.com/szinn/BookBoss/commit/aadb44b893e43792a4b6991761a00e25f4d64b97))
+- _(core)_ Keep an import reviewable if storing its files fails - ([9e031a8](https://github.com/szinn/BookBoss/commit/9e031a80c47527fea46cc7e35c7f6cd68c53e025))
+- _(core)_ Retry a failed import and report it when it fails for good - ([e8741d2](https://github.com/szinn/BookBoss/commit/e8741d28c5be52d80bb51ba0bfb9107c670cec5f))
+- _(core)_ Keep a bookdrop file that can't be moved to the trash - ([2cd8663](https://github.com/szinn/BookBoss/commit/2cd866333045686b21a6ef19fe57fbdf738c4409))
+- _(database)_ End a claim that another server won - ([daab94e](https://github.com/szinn/BookBoss/commit/daab94e3809f935f14093b9ffb3c91c6925bb792))
+- _(database)_ Store every import error text - ([215254a](https://github.com/szinn/BookBoss/commit/215254a1d0d9e695cc6779c3ef312afb1e0609e7))
+- _(frontend)_ Finish an SSO sign-in only in the session that started it - ([2320de3](https://github.com/szinn/BookBoss/commit/2320de37877de191f85bc7436f4fa5890143b005))
+- _(frontend)_ Keep the session after a failed load - ([5319ee8](https://github.com/szinn/BookBoss/commit/5319ee89c562b3816ddc206045b4760f17177848))
+- _(storage)_ Keep both files when the trash already has one with that name - ([df9d4ca](https://github.com/szinn/BookBoss/commit/df9d4ca22494d785c92b0316a2fe6a95e5ee837e))
+
 ## [0.8.43](https://github.com/szinn/BookBoss/compare/v0.8.42..v0.8.43) - 2026-12-28
 
 ### Bug Fixes
