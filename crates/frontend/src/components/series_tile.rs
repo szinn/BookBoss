@@ -55,6 +55,7 @@ pub(crate) fn SeriesTile(data: SeriesTileData) -> Element {
                             rsx! {
                                 img {
                                     key: "{cover.book_token}",
+                                    loading: "lazy",
                                     src: "/api/v1/covers/{cover.book_token}?v={cover.version}",
                                     alt: "{data.name}",
                                     class: "object-cover rounded shadow-sm",
