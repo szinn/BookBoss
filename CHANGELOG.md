@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.46](https://github.com/szinn/BookBoss/compare/v0.8.45..v0.8.46) - 2027-01-02
+
+### Bug Fixes
+
+- _(frontend)_ Tell the user when signing out fails - ([a477930](https://github.com/szinn/BookBoss/commit/a477930d8e74bed4d12123ba9f555eb6cd5c6348))
+
+### Performance
+
+- _(frontend)_ Lazy-load covers on the series page - ([5a98266](https://github.com/szinn/BookBoss/commit/5a982661c8e880ed3aab266a4fb816bc7737faae))
+- _(frontend)_ Let browsers cache covers on the series page - ([c7ce30e](https://github.com/szinn/BookBoss/commit/c7ce30e097b2e0f866e580f33dffece6c14bd26b))
+
 ## [0.8.45](https://github.com/szinn/BookBoss/compare/v0.8.44..v0.8.45) - 2026-12-29
 
 ### Features
