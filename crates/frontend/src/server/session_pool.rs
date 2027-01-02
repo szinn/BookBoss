@@ -76,8 +76,8 @@ pub(crate) fn with_session_layers(router: Router, store: SessionStore<BackendSes
 ///
 /// A session missing from memory is refused too: `SessionLayer` has just put it
 /// there, so a parallel request has removed it, usually after a failed load.
-/// The handler would see nobody signed in, and signing in or out would do
-/// nothing.
+/// The handler would see nobody signed in, and signing in would do nothing.
+/// Signing out would still work, because it also deletes the stored session.
 async fn refuse_failed_load(session: Session<BackendSessionPool>, request: Request, next: Next) -> Response {
     if session.get::<bool>(LOAD_FAILED_KEY).is_some() {
         // The only error is that a parallel request has already removed it.
@@ -241,7 +241,7 @@ mod tests {
 
     use super::{BackendSessionPool, refuse_failed_load, session_config, session_user_id};
     use crate::server::{
-        captured_log::capture_log,
+        captured_log::{capture_log, capture_log_all_threads},
         test_app::{ANONYMOUS, Browser, SessionFaults, TestApp},
     };
 
@@ -540,6 +540,101 @@ mod tests {
 
         assert_eq!(Browser::default().whoami(&app).await, ANONYMOUS);
         app.sign_in(&bob).await;
+    }
+
+    async fn sign_out(browser: &mut Browser, app: &TestApp) -> (StatusCode, String) {
+        browser.call(app, Method::PUT, "/api/v1/logout", &json!({})).await
+    }
+
+    /// Asserts that the session in `old`'s cookie is no longer saved, and that
+    /// the cookie is anonymous, also once nothing is left in memory.
+    async fn assert_ended(app: &TestApp, old: &Browser) {
+        let id = old.session_id().to_owned();
+        // Checked before any request, which could save over the session.
+        assert!(!app.session_ids().await.contains(&id), "the session is still saved");
+        assert_eq!(old.clone().whoami(app).await, ANONYMOUS);
+        // The error only says that it wasn't in memory.
+        let _ = app.store.force_memory_remove_session(id);
+        assert_eq!(old.clone().whoami(app).await, ANONYMOUS);
+    }
+
+    /// An app that saves on every response, so that any session left in memory
+    /// is certain to come back, with Bob signed in.
+    async fn signed_in_with_faults() -> (TestApp, Arc<SessionFaults>, Browser) {
+        let faults = Arc::new(SessionFaults::default());
+        let app = TestApp::with_session_faults(session_config().with_always_save(true), faults.clone()).await;
+        let bob = app.add_linked_user("bob", &[]).await;
+        let browser = app.sign_in(&bob).await;
+        (app, faults, browser)
+    }
+
+    #[tokio::test]
+    async fn signing_out_gives_a_new_cookie_and_ends_the_old_session() {
+        let (app, _, mut browser) = signed_in_with_faults().await;
+        let old = browser.clone();
+
+        let (status, body) = sign_out(&mut browser, &app).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(browser.session_id() != old.session_id(), "the session ID must change");
+        assert_ended(&app, &old).await;
+        assert_eq!(browser.whoami(&app).await, ANONYMOUS);
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_a_session_that_is_gone_from_memory() {
+        let (app, _, mut browser) = signed_in_with_faults().await;
+        let old = browser.clone();
+        app.lose_next_session.store(true, Ordering::SeqCst);
+
+        let (status, body) = sign_out(&mut browser, &app).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ended(&app, &old).await;
+    }
+
+    #[tokio::test]
+    async fn failing_to_end_a_session_that_is_gone_from_memory_is_an_error() {
+        let (app, faults, mut browser) = signed_in_with_faults().await;
+        let old = browser.clone();
+        faults.deletes.store(true, Ordering::SeqCst);
+        app.lose_next_session.store(true, Ordering::SeqCst);
+        let log = capture_log_all_threads();
+
+        let (status, body) = sign_out(&mut browser, &app).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.contains(old.session_id()), "the response holds a session ID");
+        let log = log.text();
+        assert!(!log.contains(old.session_id()), "the log holds a session ID");
+        let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "{log}");
+        assert!(errors[0].contains("Couldn't delete the stored session of a user who signed out"), "{log}");
+        assert!(errors[0].contains("db error"), "{log}");
+        // Still signed in, so trying again must work.
+        faults.deletes.store(false, Ordering::SeqCst);
+        assert_eq!(browser.whoami(&app).await, "bob");
+        let (status, body) = sign_out(&mut browser, &app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ended(&app, &old).await;
+    }
+
+    /// Here `SessionLayer` also tries to delete the session, after `logout` has
+    /// returned its error.
+    #[tokio::test]
+    async fn failing_to_end_a_session_in_memory_is_an_error_and_can_be_repeated() {
+        let (app, faults, mut browser) = signed_in_with_faults().await;
+        let old = browser.clone();
+        faults.deletes.store(true, Ordering::SeqCst);
+
+        let (status, body) = sign_out(&mut browser, &app).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.contains(old.session_id()), "the response holds a session ID");
+        faults.deletes.store(false, Ordering::SeqCst);
+        let (status, body) = sign_out(&mut browser, &app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ended(&app, &old).await;
     }
 
     #[test]

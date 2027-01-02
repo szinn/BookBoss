@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tracing::{Level, subscriber::DefaultGuard};
+use tracing::{Level, Subscriber, subscriber::DefaultGuard};
 
 /// Collects what is logged while it is the writer of a subscriber.
 #[derive(Clone, Default)]
@@ -35,11 +35,26 @@ pub(crate) fn capture_log() -> (Log, DefaultGuard) {
 /// Like `capture_log`, with messages up to `level`.
 pub(crate) fn capture_log_at(level: Level) -> (Log, DefaultGuard) {
     let log = Log::default();
+    let guard = tracing::subscriber::set_default(subscriber(&log, level));
+    (log, guard)
+}
+
+/// Like `capture_log`, for all threads and the rest of the process. Server
+/// functions run on threads of their own, which `capture_log` misses.
+///
+/// This works once per process, which is enough because nextest runs every test
+/// in its own.
+pub(crate) fn capture_log_all_threads() -> Log {
+    let log = Log::default();
+    tracing::subscriber::set_global_default(subscriber(&log, Level::INFO)).unwrap();
+    log
+}
+
+fn subscriber(log: &Log, level: Level) -> impl Subscriber + Send + Sync + use<> {
     let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_max_level(level)
         .with_ansi(false)
         .with_writer(move || writer.clone())
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
+        .finish()
 }

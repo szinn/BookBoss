@@ -12,8 +12,9 @@ use std::{
 use axum::{
     Extension, Router,
     body::Body,
-    extract::Path,
+    extract::{Path, State},
     http::{Method, Request, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::Response,
     routing::get,
 };
@@ -52,6 +53,9 @@ pub(crate) struct TestApp {
     pub(crate) store: SessionStore<BackendSessionPool>,
     pub(crate) services: Arc<CoreServices>,
     pub(crate) gate: Arc<Gate>,
+    /// While set, the next request's session is removed from memory just before
+    /// its handler runs, as a parallel request whose load failed can do.
+    pub(crate) lose_next_session: Arc<AtomicBool>,
 }
 
 impl TestApp {
@@ -131,10 +135,20 @@ impl TestApp {
         if let Some(cell) = oidc_cell {
             router = router.merge(oidc_router()).layer(Extension(Arc::new(cell)));
         }
-        let router = router.layer(Extension(services.clone())).layer(Extension(gate.clone()));
+        let lose_next_session = Arc::new(AtomicBool::default());
+        let router = router
+            .layer(Extension(services.clone()))
+            .layer(Extension(gate.clone()))
+            .layer(from_fn_with_state(lose_next_session.clone(), lose_session));
         let router = with_session_layers(router, store.clone());
 
-        Self { router, store, services, gate }
+        Self {
+            router,
+            store,
+            services,
+            gate,
+            lose_next_session,
+        }
     }
 
     /// Adds a user who is linked to an SSO identity.
@@ -216,6 +230,8 @@ pub(crate) struct SessionFaults {
     pub(crate) loads: AtomicUsize,
     /// Whether `store` fails.
     pub(crate) saves: AtomicBool,
+    /// Whether `delete_by_id` fails.
+    pub(crate) deletes: AtomicBool,
     /// Whether `delete_by_user_id` and `delete_by_expiry` fail.
     cleanup: AtomicBool,
 }
@@ -256,6 +272,9 @@ impl AuthService for FailingAuthService {
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<(), Error> {
+        if self.faults.deletes.load(Ordering::SeqCst) {
+            return Err(db_error());
+        }
         self.inner.delete_by_id(id).await
     }
 
@@ -353,6 +372,15 @@ async fn login(Extension(auth_session): Extension<AuthSession>, Path(id): Path<U
 
 async fn whoami(Extension(auth_session): Extension<AuthSession>) -> String {
     auth_session.current_user.map(|u| u.username).unwrap_or_default()
+}
+
+/// Runs inside the session layers, so the session has passed their checks.
+async fn lose_session(State(lose): State<Arc<AtomicBool>>, Extension(auth_session): Extension<AuthSession>, request: Request<Body>, next: Next) -> Response {
+    if lose.swap(false, Ordering::SeqCst) {
+        let session = auth_session.session;
+        session.get_store().force_memory_remove_session(session.get_session_id()).unwrap();
+    }
+    next.run(request).await
 }
 
 async fn held(Extension(gate): Extension<Arc<Gate>>) {
